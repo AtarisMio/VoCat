@@ -1,0 +1,37 @@
+# Include in the http block. Use a dedicated TLS port. Never forward arbitrary paths or request headers.
+limit_req_zone $binary_remote_addr zone=yak_reports:1m rate=15r/m;
+limit_conn_zone $binary_remote_addr zone=yak_connections:1m;
+server {
+    listen 0.0.0.0:54443 ssl;
+    server_name push.example.org;
+    ssl_certificate /etc/letsencrypt/live/push.example.org/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/push.example.org/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    access_log off;
+    error_log /dev/null crit;
+    server_tokens off;
+    client_max_body_size 2k;
+    client_body_buffer_size 4k;
+    client_body_timeout 5s;
+    client_header_timeout 5s;
+    keepalive_timeout 5s;
+    limit_conn yak_connections 5;
+    limit_req zone=yak_reports burst=8 nodelay;
+    limit_req_status 429;
+    if ($host != push.example.org) { return 404; }
+    location ~ "^/yak/token/(primary|[a-f0-9]{32})/[a-zA-Z0-9_-]{43}$" {
+        if ($request_method != POST) { return 404; }
+        if ($args != "") { return 404; }
+        proxy_pass_request_headers off;
+        proxy_set_header Host localhost;
+        proxy_set_header Content-Type $http_content_type;
+        proxy_set_header Content-Encoding $http_content_encoding;
+        proxy_http_version 1.1;
+        proxy_pass http://127.0.0.1:18789;
+        proxy_redirect off;
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 12s;
+        proxy_next_upstream off;
+    }
+    location / { return 404; }
+}

@@ -22,7 +22,7 @@ function inRange(value: number | "", max: number) {
   return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= max;
 }
 
-export function YakReplaySettings() {
+export function YakReplaySettings({ onPreviewChange }: { onPreviewChange: (enabled: boolean) => void }) {
   const { t } = useI18n();
   const [saved, setSaved] = useState<Settings | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -38,6 +38,10 @@ export function YakReplaySettings() {
   const valid = values && limits.every(({ key, max }) => inRange(values[key], max));
   const reducing = saved && draft && valid &&
     (Number(draft.retentionDays) < saved.retentionDays || Number(draft.perDeviceLimit) < saved.perDeviceLimit);
+
+  useEffect(() => {
+    onPreviewChange(saved?.previewBody === true);
+  }, [saved?.previewBody, onPreviewChange]);
 
   useEffect(() => {
     const controller = new AbortController();

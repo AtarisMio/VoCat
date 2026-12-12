@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -99,7 +100,7 @@ func TestYakSMSOriginalBodyAndAccountIsolation(t *testing.T) {
 }
 
 func TestYakSMSNeverReplaysToReplacementOrAfterUncertainWrite(t *testing.T) {
-	for _, scenario := range []string{"replacement", "removed", "unconfirmed", "alert failed", "offline before write"} {
+	for _, scenario := range []string{"replacement", "removed", "rejected", "unconfirmed", "alert failed", "offline before write"} {
 		t.Run(scenario, func(t *testing.T) {
 			s, p := newYakSMSFixture(t)
 			ctx := t.Context()
@@ -108,6 +109,9 @@ func TestYakSMSNeverReplaysToReplacementOrAfterUncertainWrite(t *testing.T) {
 				t.Fatal(err)
 			}
 			switch scenario {
+			case "rejected":
+				p.online["b"] = true
+				p.failure = errors.New("handset rejected SIP message (SIP 415)")
 			case "unconfirmed":
 				p.online["b"] = true
 				p.failure = endpoint.ErrMessageUnconfirmed
@@ -129,7 +133,7 @@ func TestYakSMSNeverReplaysToReplacementOrAfterUncertainWrite(t *testing.T) {
 				p.extensions["b"] = "1004"
 			case "removed":
 				delete(p.extensions, "b")
-			case "unconfirmed", "alert failed":
+			case "unconfirmed", "alert failed", "rejected":
 				want = 1
 			case "offline before write":
 				want = 2 // one failed preflight, one confirmed
@@ -139,8 +143,8 @@ func TestYakSMSNeverReplaysToReplacementOrAfterUncertainWrite(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if scenario == "unconfirmed" && p.alerts != 1 {
-				t.Fatal("missing generic reminder on unconfirmed write")
+			if (scenario == "unconfirmed" || scenario == "rejected") && p.alerts != 1 {
+				t.Fatal("missing reminder after failed write")
 			}
 			if len(p.delivered) != want {
 				t.Fatal("wrong delivery count", len(p.delivered))

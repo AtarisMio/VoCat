@@ -68,6 +68,8 @@ func maskDeviceToken(value string) string {
 // Settings coordinates a private desired configuration and acknowledgement
 // with the local relay supervisor. The relay acknowledges only applied revisions.
 type Settings struct {
+	multi      bool
+	origin     string
 	directory  string
 	httpsProxy netip.Addr
 	mu         sync.RWMutex
@@ -107,11 +109,17 @@ func (s *Settings) viewLocked() SettingsView {
 	}
 	view.Configured = true
 	view.CallsEnabled, view.SMSEnabled = desired.CallsEnabled, desired.SMSEnabled
-	view.MaskedConfig = &maskedDeviceConfig{
-		AlertToken: maskDeviceToken(desired.Config.AlertToken), Endpoint: desired.Config.Endpoint,
-		Environment: desired.Config.Environment, PushSecret: secretMask,
-		Token: maskDeviceToken(desired.Config.Token), Topic: desired.Config.Topic,
+	config := desired.Config
+	if s.Multi() {
+		book, bookErr := s.currentBook()
+		if bookErr != nil {
+			view.State = "error"
+			return view
+		}
+		config = book.Devices[0].Config
 	}
+	masked := maskExport(config)
+	view.MaskedConfig = &masked
 	view.State = "applying"
 	var status struct {
 		Revision string `json:"revision"`
@@ -148,8 +156,40 @@ func (s *Settings) Save(raw string, callsEnabled, smsEnabled bool) (SettingsView
 		}
 		return SettingsView{}, readErr
 	}
+	var book receivers
+	var before []byte
+	if s.Multi() {
+		switch {
+		case readErr == nil:
+			var err error
+			book, err = s.currentBook()
+			if err != nil {
+				return SettingsView{}, err
+			}
+			if raw != "" {
+				before, err = json.Marshal(book)
+				if err != nil {
+					return SettingsView{}, err
+				}
+				book.Devices[0].replace(replacement)
+				book.PrimarySource = source(replacement)
+				if err := book.check(); err != nil {
+					return SettingsView{}, err
+				}
+			}
+		case errors.Is(readErr, os.ErrNotExist):
+			book = newBook(replacement)
+		default:
+			return SettingsView{}, readErr
+		}
+	}
 	if readErr == nil && desired.CallsEnabled == callsEnabled && desired.SMSEnabled == smsEnabled &&
 		(raw == "" || desired.Config == replacement) {
+		if s.Multi() && raw != "" {
+			if err := s.saveBook(book); err != nil {
+				return SettingsView{}, err
+			}
+		}
 		return s.viewLocked(), nil
 	}
 	if raw != "" {
@@ -161,22 +201,23 @@ func (s *Settings) Save(raw string, callsEnabled, smsEnabled bool) (SettingsView
 	}
 	desired.Revision = hex.EncodeToString(random[:])
 	desired.CallsEnabled, desired.SMSEnabled = callsEnabled, smsEnabled
-	file, err := os.CreateTemp(s.directory, ".device-*")
+	data, err := json.Marshal(desired)
 	if err != nil {
 		return SettingsView{}, err
 	}
-	defer os.Remove(file.Name())
-	defer file.Close()
-	if err := json.NewEncoder(file).Encode(desired); err != nil {
-		return SettingsView{}, err
+	if s.Multi() && raw != "" {
+		if err := s.saveBook(book); err != nil {
+			return SettingsView{}, err
+		}
 	}
-	if err := file.Sync(); err != nil {
-		return SettingsView{}, err
-	}
-	if err := file.Close(); err != nil {
-		return SettingsView{}, err
-	}
-	if err := os.Rename(file.Name(), filepath.Join(s.directory, "device.json")); err != nil {
+	if err := writePrivate(filepath.Join(s.directory, "device.json"), data); err != nil {
+		if s.Multi() && raw != "" {
+			if before != nil {
+				err = errors.Join(err, writePrivate(s.bookPath(), before))
+			} else {
+				err = errors.Join(err, os.Remove(s.bookPath()))
+			}
+		}
 		return SettingsView{}, err
 	}
 	return s.viewLocked(), nil

@@ -98,3 +98,19 @@ func (b *Bridge) PreviewSMS(ctx context.Context, route SMSRoute, title, body str
 		return b.push.NotifyPreview(ctx, title, body)
 	})
 }
+
+// TargetSMS sends an APNs notification to one previously selected receiver.
+// Only the SIP route writes a chat. Stale routes never fall back to v1.
+func (b *Bridge) TargetSMS(ctx context.Context, route SMSRoute, target yakpush.AlertTarget, title, body string) error {
+	if b == nil || !b.push.SupportsMessage() || !b.pushSettings.Multi() || route.Extension == "" || route.Revision == "" {
+		return ErrSMSNotReady
+	}
+	ctx = yakpush.ContextWithSMSRevision(ctx, route.pushRevision)
+	return b.withSMS(ctx, func() error {
+		current := b.SMSRoute(route.DeviceID, route.pushRevision)
+		if current.Extension != route.Extension || current.Revision != route.Revision {
+			return ErrSMSNotReady
+		}
+		return b.pushSettings.NotifyTarget(ctx, b.push, target, route.Extension, title, body)
+	})
+}

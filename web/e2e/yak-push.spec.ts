@@ -308,3 +308,174 @@ test("does not request replay settings without self-hosted push", async ({ page 
   await expect(page.getByRole("form", { name: "离线短信补发" })).toHaveCount(0);
   expect(replayRequests).toEqual([]);
 });
+
+const devicesPath = "**/api/settings/yak-push/devices";
+
+async function mockYakDevices(page: Page, clipboard = true) {
+  const push = await mockSettings(page);
+  await page.addInitScript(enabled => {
+    const copies: string[] = [];
+    Object.defineProperty(navigator, "clipboard", { value: {
+      writeText: async (value: string) => {
+        if (!enabled) throw new Error();
+        copies.push(value);
+      },
+      readText: async () => copies.join(","),
+    } });
+  }, clipboard);
+  await page.route("**/api/settings/sip", route => route.fulfill({ json: { data: {
+    configured: true, enabled: true, transport: "tls", extension: "7001", account_enabled: true, device_id: "usb-1",
+    additional_extensions: [{ extension: "7002", enabled: true, device_id: "usb-2" }],
+  } } }));
+  await page.route("**/api/settings/yak-push", route => route.fulfill({ json: { data: {
+    available: true, configured: true, state: "ready", calls_enabled: true, sms_enabled: true, masked_config: maskedConfig,
+  } } }));
+  const primary = {
+    id: "primary", name: "主设备", calls_enabled: true, sms_enabled: true, preview_body: true, extensions: [] as string[],
+    masked_config: maskedConfig, callback_enabled: false, last_report_at: "",
+  };
+  const registry = { callback_available: true, devices: [primary] };
+  const changes: unknown[] = [];
+  await page.route(devicesPath, async route => {
+    const req = route.request();
+    expect(new URL(req.url()).search).toBe("");
+    let callback_url: string | undefined;
+    if (req.method() !== "GET") {
+      const body = req.postDataJSON();
+      changes.push(body);
+      const entry = registry.devices.find(row => row.id === body.id)!;
+      if (req.method() === "PUT") {
+        const { config_json: _, ...rest } = body;
+        if (entry) Object.assign(entry, rest);
+        else registry.devices.push({ ...primary, ...rest, id: "fixture-device" });
+      } else if (body.action === "remove") {
+        registry.devices = registry.devices.filter(row => row !== entry);
+      } else {
+        entry.callback_enabled = body.action !== "revoke";
+        if (entry.callback_enabled) callback_url = "https://callback.example.test/mock/" + body.action + "/" + body.id;
+      }
+    }
+    await route.fulfill({ json: { data: { ...registry, callback_url } } });
+  });
+  return { ...push, registry, changes, section: page.getByRole("region", { name: "Apple 接收设备" }) };
+}
+
+test("manages each Apple receiver independently with explicit extension and preview consent", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  const { changes, section, tests, saves } = await mockYakDevices(page);
+  await page.goto("/settings");
+  const primary = section.getByRole("article", { name: "主设备" });
+  await expect(primary.getByText("所有分机")).toBeVisible();
+  await expect(primary.getByRole("button", { name: "移除接收设备" })).toHaveCount(0);
+  await primary.getByRole("button", { name: "编辑" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByLabel("此设备的 YakPhone 配置 JSON")).toHaveCount(0);
+  await dialog.getByLabel("设备名称").fill("Phone");
+  const save = dialog.getByRole("button", { name: "保存接收设备" });
+  await save.click();
+  await expect(section.getByRole("article", { name: "Phone" })).toBeVisible();
+  expect(changes[0]).toEqual({ id: "primary", name: "Phone", calls_enabled: true, sms_enabled: true,
+    preview_body: true, extensions: [], config_json: "" });
+  await section.getByRole("button", { name: "添加接收设备" }).click();
+  await dialog.getByLabel("设备名称").fill("iPad");
+  await expect(save).toBeDisabled();
+  const exportBox = dialog.getByLabel("此设备的 YakPhone 配置 JSON");
+  await exportBox.fill(fixtureConfig);
+  await dialog.getByRole("checkbox", { name: /所有分机/ }).uncheck();
+  await expect(save).toBeDisabled();
+  await dialog.getByRole("checkbox", { name: /7002/ }).check();
+  await dialog.getByRole("switch", { name: "来电唤醒" }).click();
+  await expect(dialog.getByRole("switch", { name: "锁屏预览短信正文" })).not.toBeChecked();
+  await dialog.getByRole("switch", { name: "锁屏预览短信正文" }).click();
+  await save.click();
+  const tablet = section.getByRole("article", { name: "iPad" });
+  await expect(tablet.getByText(/7002/)).toBeVisible();
+  expect(changes[1]).toEqual({ id: "", name: "iPad", calls_enabled: false, sms_enabled: true, preview_body: true,
+    extensions: ["7002"], config_json: fixtureConfig });
+  await expect(tablet.getByText("短信提醒")).toBeVisible();
+  await expect(tablet.getByText("短信预览")).toHaveCount(0);
+  const replay = page.getByRole("form", { name: "离线短信补发" });
+  await replay.getByRole("switch", { name: "锁屏预览短信正文" }).click();
+  await replay.getByRole("button", { name: "保存补发设置" }).click();
+  await expect(tablet.getByText("短信预览")).toBeVisible();
+  await tablet.getByRole("button", { name: "编辑" }).click();
+  await expect(exportBox).toHaveValue("");
+  await expect(dialog.getByRole("checkbox", { name: /7002/ })).toBeChecked();
+  await dialog.getByRole("button", { name: "取消" }).click();
+  await section.screenshot({ path: testInfo.outputPath("yak-devices-mobile.png") });
+  expect(await section.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await tablet.getByRole("button", { name: "移除接收设备" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "移除接收设备" }).click();
+  await expect(tablet).toHaveCount(0);
+  expect(changes[2]).toEqual({ id: "fixture-device", action: "remove" });
+  expect(await page.evaluate(() => JSON.stringify([sessionStorage, localStorage]))).not.toContain("fixture-call-token");
+  expect(saves).toEqual([]);
+  expect(tests).toEqual([]);
+});
+
+test("keeps callback URLs private and requires confirmation before rotation or revocation", async ({ page }) => {
+  const { registry, changes, section, tests } = await mockYakDevices(page);
+  await page.goto("/settings");
+  await expect(section.getByText(/voip_token.*alert_token/)).toBeVisible();
+  const copy = section.getByRole("button", { name: "生成并复制回调地址" });
+  await expect(copy).toBeVisible();
+  expect(changes).toEqual([]);
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("");
+  await copy.click();
+  await expect(section.getByText("回调地址已复制，请在对应设备的 YakPhone 中粘贴并保存。")).toBeVisible();
+  await section.getByRole("button", { name: "重置并复制" }).click();
+  const confirm = page.getByRole("alertdialog");
+  await confirm.getByRole("button", { name: "取消" }).click();
+  expect(changes).toEqual([{ id: "primary", action: "copy" }]);
+  await section.getByRole("button", { name: "重置并复制" }).click();
+  await confirm.getByRole("button", { name: "重置并复制" }).click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toEqual(
+    "https://callback.example.test/mock/copy/primary,https://callback.example.test/mock/rotate/primary");
+  registry.devices[0].last_report_at = "2026-01-01T01:20:00Z";
+  await section.getByRole("button", { name: "刷新设备列表" }).click();
+  await expect(section.getByText(/最近上报/)).toBeVisible();
+  await section.getByRole("button", { name: "撤销回调" }).click();
+  await confirm.getByRole("button", { name: "撤销回调" }).click();
+  await expect(copy).toBeVisible();
+  expect(changes).toEqual(["copy", "rotate", "revoke"].map(action => ({ id: "primary", action })));
+  expect(await page.evaluate(() => JSON.stringify([sessionStorage, localStorage, document.body.innerHTML])))
+    .not.toContain("callback.example.test");
+  expect(tests).toEqual([]);
+});
+
+test("reveals a callback only on demand after clipboard failure and clears it on close", async ({ page }) => {
+  const { section } = await mockYakDevices(page, false);
+  await page.goto("/settings");
+  await section.getByRole("button", { name: "生成并复制回调地址" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByText(/浏览器未允许/)).toBeVisible();
+  await expect(dialog.getByRole("textbox")).toHaveCount(0);
+  await dialog.getByRole("button", { name: "显示回调地址" }).click();
+  await expect(dialog.getByRole("textbox")).toHaveValue("https://callback.example.test/mock/copy/primary");
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  expect(await page.evaluate(() => JSON.stringify([sessionStorage, localStorage, document.body.innerHTML])))
+    .not.toContain("callback.example.test");
+});
+
+test("handles a disabled callback service and keeps credentials out of errors", async ({ page }) => {
+  const { section, registry } = await mockYakDevices(page);
+  registry.callback_available = false;
+  await page.goto("/settings");
+  await expect(section.getByText("当前部署未启用 HTTPS 回调。")).toBeVisible();
+  await expect(section.getByRole("button", { name: /复制/ })).toHaveCount(0);
+  await section.getByRole("button", { name: "添加接收设备" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("设备名称").fill("New");
+  await dialog.getByLabel("此设备的 YakPhone 配置 JSON").fill(fixtureConfig);
+  await page.route(devicesPath, route => route.fulfill({ status: 409,
+    json: { error: { code: "duplicate_yak_device", message: "private-detail" } } }), { times: 1 });
+  await dialog.getByRole("button", { name: "保存接收设备" }).click();
+  await expect(dialog.getByRole("alert")).toHaveText("这台设备已添加。请编辑原来的设备。");
+  await expect(dialog).not.toContainText("private-detail");
+  await dialog.getByRole("button", { name: "取消" }).click();
+  await page.route(devicesPath, route => route.fulfill({ status: 404, json: {} }), { times: 1 });
+  await section.getByRole("button", { name: "刷新设备列表" }).click();
+  await expect(section).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "保存 YakPhone 推送配置" })).toBeEnabled();
+});

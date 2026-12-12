@@ -114,8 +114,9 @@ func (e *Endpoint) SendMessage(ctx context.Context, binding Binding, sender, bod
 func (e *Endpoint) messageCurrent(binding Binding) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	active, ok := e.lookupLocked(binding.extension)
-	if !ok || active != binding || binding.flow == nil {
+	now := time.Now()
+	active := e.flowLocked(binding.extension, binding.peer, binding.flow, now)
+	if active == nil || active.binding != binding || binding.flow == nil {
 		return false
 	}
 	// An account's Contact must not impersonate another configured SIP
@@ -123,15 +124,18 @@ func (e *Endpoint) messageCurrent(binding Binding) bool {
 	if _, reserved := e.verifiers[binding.user]; reserved && binding.user != binding.extension {
 		return false
 	}
-	contact := e.bindings[binding.extension].contact
+	contact := active.contact
 	if contact == nil || contact.Address.User != binding.user {
 		return false
 	}
-	now := time.Now()
-	for ext, other := range e.bindings {
-		if ext != binding.extension && other.binding.flow == binding.flow && now.Before(other.expiry) &&
-			strings.EqualFold(other.binding.user, binding.user) {
-			return false
+	for ext, regs := range e.bindings {
+		if ext == binding.extension {
+			continue
+		}
+		for _, other := range regs {
+			if other.binding.flow == binding.flow && now.Before(other.expiry) && strings.EqualFold(other.binding.user, binding.user) {
+				return false
+			}
 		}
 	}
 	return true

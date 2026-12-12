@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/emiago/sipgo"
 	"github.com/emiago/sipgo/sip"
 )
 
@@ -108,8 +109,21 @@ func (e *Endpoint) Dial(ctx context.Context, binding Binding, caller string, off
 
 	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
-	tx, err := e.client.TransactionRequest(ctx, req)
+	// Pin this offer (including its SDES key) to the selected registration.
+	// A reconnect at the same address must never receive another flow's INVITE.
+	if err := sipgo.ClientRequestBuild(e.client, req); err != nil {
+		return nil, errors.New("cannot build handset invite")
+	}
+	tx, err := e.client.TransactionLayer().NewClientTransaction(ctx, req)
 	if err != nil {
+		return nil, fmt.Errorf("invite handset: %w", err)
+	}
+	if (e.Secure() && connectionTLSFlow(tx.Connection()) != binding.flow) || !e.current(binding) || ctx.Err() != nil {
+		tx.Terminate()
+		return nil, errors.New("handset registration changed or invite canceled")
+	}
+	if err := tx.Init(); err != nil {
+		tx.Terminate()
 		return nil, fmt.Errorf("invite handset: %w", err)
 	}
 	provisional := false

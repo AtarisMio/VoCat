@@ -90,20 +90,457 @@ index 0000000..ccadb10
 +	a.Body = string(text[:lo]) + ellipsis
 +	return encode()
 +}
+diff --git a/go/internal/push/receivers.go b/go/internal/push/receivers.go
+new file mode 100644
+index 0000000..bb6f717
+--- /dev/null
++++ b/go/internal/push/receivers.go
+@@ -0,0 +1,123 @@
++package push
++
++import (
++	"bytes"
++	"encoding/base64"
++	"encoding/hex"
++	"encoding/json"
++	"io"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"syscall"
++	"unicode/utf8"
++)
++
++type receiverFile struct {
++	Revision string     `json:"revision"`
++	Devices  []receiver `json:"devices"`
++}
++
++type receiver struct {
++	ID     string `json:"id"`
++	Calls  bool   `json:"calls_enabled"`
++	SMS    bool   `json:"sms_enabled"`
++	Config struct {
++		Token       string `json:"token"`
++		AlertToken  string `json:"alert_token"`
++		Secret      string `json:"push_secret"`
++		Environment string `json:"environment"`
++		Endpoint    string `json:"endpoint"`
++		Topic       string `json:"topic"`
++	} `json:"config"`
++}
++
++func validReceiverHex(s string) bool {
++	if len(s) != 32 || s != strings.ToLower(s) {
++		return false
++	}
++	_, err := hex.DecodeString(s)
++	return err == nil
++}
++
++func validReceiverToken(s string) bool {
++	token, err := hex.DecodeString(s)
++	return err == nil && len(token) > 1 && bytes.Count(token, token[:1]) != len(token)
++}
++
++func (d *receiver) valid() bool {
++	cfg := d.Config
++	if cfg.Environment != "production" || cfg.Topic != "com.yakteam.phone.voip" || cfg.Endpoint != "https://api.push.apple.com" ||
++		!validReceiverToken(cfg.Token) || !validReceiverToken(cfg.AlertToken) || strings.EqualFold(cfg.Token, cfg.AlertToken) {
++		return false
++	}
++	raw, err := base64.StdEncoding.Strict().DecodeString(cfg.Secret)
++	return err == nil && len(raw) == 32 && base64.StdEncoding.EncodeToString(raw) == cfg.Secret && bytes.Count(raw, raw[:1]) != len(raw)
++}
++
++// The registry is written by atomic rename. Open once per request, check
++// permissions on that descriptor and reject stale or ambiguous selections.
++func lookupReceiver(h http.Header) *receiver {
++	const maxSize = 128 << 10
++	ids, versions := h.Values("X-VoCat-Receiver"), h.Values("X-VoCat-Revision")
++	if len(ids) != 1 || len(versions) != 1 || (ids[0] != "primary" && !validReceiverHex(ids[0])) || !validReceiverHex(versions[0]) {
++		return nil
++	}
++	path := os.Getenv("VOCAT_YAK_RECEIVERS_FILE")
++	if !filepath.IsAbs(path) {
++		return nil
++	}
++	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
++	if err != nil {
++		return nil
++	}
++	defer file.Close()
++	info, err := file.Stat()
++	if err != nil || info.Mode() != 0600 || info.Size() > maxSize {
++		return nil
++	}
++	data, err := io.ReadAll(io.LimitReader(file, maxSize+1))
++	var reg receiverFile
++	if err != nil || len(data) > maxSize || !utf8.Valid(data) || json.Unmarshal(data, &reg) != nil || reg.Revision != versions[0] {
++		return nil
++	}
++	var selected *receiver
++	for i := range reg.Devices {
++		d := &reg.Devices[i]
++		if d.ID == ids[0] {
++			if selected != nil || !d.valid() {
++				return nil
++			}
++			selected = d
++		}
++	}
++	return selected
++}
++
++// Only v2 routes can select a receiver. Never inherit the v1 device's
++// token, secret or message body, and do not modify shared configuration.
++func selectReceiver(r *http.Request, c *Config) bool {
++	d := lookupReceiver(r.Header)
++	if d == nil || c.Environment != "production" {
++		return false
++	}
++	c.Secret = d.Config.Secret
++	c.Message = nil
++	switch r.URL.Path {
++	case "/v2/call":
++		if !d.Calls || c.Topic != d.Config.Topic {
++			return false
++		}
++		c.Token = d.Config.Token
++		c.EncryptPayload = true
++	case "/v2/alert":
++		if !d.SMS || c.Topic != "com.yakteam.phone" {
++			return false
++		}
++		c.Token = d.Config.AlertToken
++	default:
++		return false
++	}
++	return true
++}
+diff --git a/go/internal/push/receivers_test.go b/go/internal/push/receivers_test.go
+new file mode 100644
+index 0000000..1e6cf11
+--- /dev/null
++++ b/go/internal/push/receivers_test.go
+@@ -0,0 +1,281 @@
++package push
++
++import (
++	"bytes"
++	"crypto/aes"
++	"crypto/cipher"
++	"encoding/base64"
++	"encoding/json"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++)
++
++const (
++	receiverEnv = "VOCAT_YAK_RECEIVERS_FILE"
++	callBody    = `{"caller_uri":"sip:81@example.com","caller_name":"Private","call_id":"one-call"}`
++	alertBody   = `{"title":"Test SIM · Example","body":"Private message"}`
++)
++
++func receiverFixture() receiverFile {
++	registry := receiverFile{Revision: strings.Repeat("ab", 16)}
++	for i, id := range []string{"primary", strings.Repeat("cd", 16)} {
++		secret := make([]byte, 32)
++		for j := range secret {
++			secret[j] = byte(i + j)
++		}
++		d := receiver{ID: id, Calls: true, SMS: true}
++		d.Config.Environment = "production"
++		d.Config.Endpoint = "https://api.push.apple.com"
++		d.Config.Topic = "com.yakteam.phone.voip"
++		d.Config.Token = strings.Repeat([]string{"0a0b", "0c0d"}[i], 16)
++		d.Config.AlertToken = strings.Repeat([]string{"0e0f", "1011"}[i], 16)
++		d.Config.Secret = base64.StdEncoding.EncodeToString(secret)
++		registry.Devices = append(registry.Devices, d)
++	}
++	return registry
++}
++
++func installReceivers(t *testing.T, reg receiverFile) string {
++	t.Helper()
++	data, err := json.Marshal(reg)
++	if err != nil {
++		t.Fatal(err)
++	}
++	file := filepath.Join(t.TempDir(), "receivers.json")
++	if err := os.WriteFile(file, data, 0600); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv(receiverEnv, file)
++	return file
++}
++
++func receiverRequest(path, body, id, revision string) *http.Request {
++	req := httptest.NewRequest("POST", path, strings.NewReader(body))
++	req.Header.Set("Authorization", "Bearer "+testAPIKey)
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("X-VoCat-Receiver", id)
++	req.Header.Set("X-VoCat-Revision", revision)
++	return req
++}
++
++func TestReceiverTargetsInParallel(t *testing.T) {
++	s := testService(t)
++	reg := receiverFixture()
++	installReceivers(t, reg)
++	beforeCall, beforeAlert, beforeMessage := *s.call, *s.message, *s.message.Message
++	var attempts atomic.Int32
++	s.client.Transport = testTransport(func(req *http.Request) (*http.Response, error) {
++		attempts.Add(1)
++		body, err := io.ReadAll(req.Body)
++		if err != nil || req.URL.Host != "api.push.apple.com" || req.Header.Get("X-VoCat-Receiver") != "" || req.Header.Get("X-VoCat-Revision") != "" {
++			t.Error("unexpected APNs request")
++		}
++		if req.Header.Get("apns-push-type") == "voip" {
++			var envelope encryptedPayload
++			if json.Unmarshal(body, &envelope) != nil || envelope.Kind != "call" || bytes.Contains(body, []byte("sip:81@example.com")) || req.Header.Get("apns-topic") != "com.yakteam.phone.voip" {
++				t.Error("call is not encrypted for VoIP")
++			}
++			data, err := base64.StdEncoding.DecodeString(envelope.Ciphertext)
++			if err != nil || len(data) < 28 {
++				t.Error("invalid encrypted call")
++				return nil, io.ErrUnexpectedEOF
++			}
++			verified := false
++			for _, d := range reg.Devices {
++				key, _ := encryptionKey(d.Config.Secret)
++				block, _ := aes.NewCipher(key)
++				gcm, _ := cipher.NewGCM(block)
++				opened, err := gcm.Open(nil, data[:12], data[12:], []byte(encryptionLabel+"|call|com.yakteam.phone.voip"))
++				want := req.URL.Path == "/3/device/"+d.Config.Token
++				if (err == nil) != want {
++					t.Error("call key does not belong to selected device")
++				}
++				var call IncomingCall
++				if want && json.Unmarshal(opened, &call) == nil && call.CallID != nil && *call.CallID == "one-call" && call.CallerName == d.ID {
++					verified = true
++				}
++			}
++			if !verified {
++				t.Error("wrong call recipient")
++			}
++		} else {
++			if req.Header.Get("apns-push-type") != "alert" || req.Header.Get("apns-topic") != "com.yakteam.phone" {
++				t.Error("unexpected alert headers")
++			}
++			verified := false
++			for _, d := range reg.Devices {
++				if req.URL.Path != "/3/device/"+d.Config.AlertToken {
++					continue
++				}
++				want := `{"aps":{"alert":{"title":"Test SIM · Example","body":"` + d.ID + `"},"sound":"default"}}`
++				if string(body) == want || string(body) == `{"aps":{"alert":{"title":"VoCat","body":"收到新短信，请打开 Yak 查看。"},"sound":"default"}}` {
++					verified = true
++				}
++			}
++			if !verified {
++				t.Error("wrong alert recipient or unexpected message fields")
++			}
++		}
++		return &http.Response{StatusCode: 200, Header: http.Header{"Apns-Id": {"private"}}, Body: io.NopCloser(strings.NewReader(""))}, nil
++	})
++	var wg sync.WaitGroup
++	for _, d := range reg.Devices {
++		for _, test := range []struct{ path, body string }{
++			{"/v2/call", strings.Replace(callBody, "Private", d.ID, 1)},
++			{"/v2/alert", strings.Replace(alertBody, "Private message", d.ID, 1)},
++			{"/v2/alert", "{}"},
++		} {
++			wg.Add(1)
++			go func() {
++				defer wg.Done()
++				out := httptest.NewRecorder()
++				s.ServeHTTP(out, receiverRequest(test.path, test.body, d.ID, reg.Revision))
++				if out.Code != 200 || strings.TrimSpace(out.Body.String()) != `{"status":200}` {
++					t.Errorf("unsafe or failed response %d", out.Code)
++				}
++			}()
++		}
++	}
++	wg.Wait()
++	if attempts.Load() != 6 || *s.call != beforeCall || *s.message != beforeAlert || *s.message.Message != beforeMessage {
++		t.Fatal("shared state changed or attempts lost")
++	}
++}
++
++func TestReceiverRejectsUnsafeSelectorAndRegistry(t *testing.T) {
++	s := testService(t)
++	s.client.Transport = testTransport(func(*http.Request) (*http.Response, error) {
++		t.Fatal("unauthorized push reached APNs")
++		return nil, nil
++	})
++	reg := receiverFixture()
++	deny := func(r *http.Request, status int) {
++		t.Helper()
++		w := httptest.NewRecorder()
++		s.ServeHTTP(w, r)
++		if w.Code != status || w.Header().Get("Cache-Control") != "no-store" {
++			t.Fatalf("got %d want %d", w.Code, status)
++		}
++		if status == 503 && strings.TrimSpace(w.Body.String()) != `{"error":"receiver unavailable","stage":"configuration"}` {
++			t.Fatal("distinguishable receiver error")
++		}
++	}
++	request := func() *http.Request { return receiverRequest("/v2/call", callBody, "primary", reg.Revision) }
++	t.Setenv(receiverEnv, "")
++	deny(request(), 503)
++	t.Setenv(receiverEnv, "receivers.json")
++	deny(request(), 503)
++	f := installReceivers(t, reg)
++	r := request()
++	r.Header.Del("Authorization")
++	deny(r, 401)
++	r = request()
++	r.Method = http.MethodGet
++	deny(r, 405)
++	deny(receiverRequest("/v2/message", alertBody, "primary", reg.Revision), 404)
++	deny(receiverRequest("/v2/call", `{"caller_uri":"sip:test","token":"not allowed"}`, "primary", reg.Revision), 400)
++	deny(receiverRequest("/v2/alert", `{"alert_token":"not allowed"}`, "primary", reg.Revision), 400)
++	for _, name := range []string{"X-VoCat-Receiver", "X-VoCat-Revision"} {
++		r := request()
++		r.Header.Add(name, r.Header.Get(name))
++		deny(r, 503)
++		r = request()
++		r.Header.Del(name)
++		deny(r, 503)
++	}
++	for _, id := range []string{"", "bad", "PRIMARY", strings.Repeat("fe", 16)} {
++		deny(receiverRequest("/v2/call", callBody, id, reg.Revision), 503)
++	}
++	deny(receiverRequest("/v2/call", callBody, "primary", strings.Repeat("af", 16)), 503)
++	for _, revision := range []string{"", strings.ToUpper(reg.Revision), reg.Revision[:20], strings.Repeat("zz", 16)} {
++		invalid := receiverFixture()
++		invalid.Revision = revision
++		installReceivers(t, invalid)
++		deny(receiverRequest("/v2/alert", alertBody, "primary", revision), 503)
++	}
++	t.Setenv(receiverEnv, f)
++	link := f + ".link"
++	if err := os.Symlink(f, link); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv(receiverEnv, link)
++	deny(request(), 503)
++	t.Setenv(receiverEnv, f)
++	if err := os.Chmod(f, 0644); err != nil {
++		t.Fatal(err)
++	}
++	deny(request(), 503)
++	if err := os.Chmod(f, 0600); err != nil {
++		t.Fatal(err)
++	}
++	for _, text := range []string{"{}", "invalid", strings.Repeat(" ", 128*1024+1)} {
++		if os.WriteFile(f, []byte(text), 0600) != nil {
++			t.Fatal("invalid fixture")
++		}
++		deny(request(), 503)
++	}
++	for _, mutate := range []func(*receiver){
++		func(d *receiver) { d.Calls = false },
++		func(d *receiver) { d.Config.Endpoint = "https://example.com" },
++		func(d *receiver) { d.Config.Topic = "other" },
++		func(d *receiver) { d.Config.Environment = "development" },
++		func(d *receiver) { d.Config.Token = "bad" },
++		func(d *receiver) { d.Config.AlertToken = d.Config.Token },
++		func(d *receiver) { d.Config.Secret = "invalid" },
++	} {
++		invalid := receiverFixture()
++		mutate(&invalid.Devices[0])
++		installReceivers(t, invalid)
++		deny(request(), 503)
++	}
++	reg.Devices[0].SMS = false
++	installReceivers(t, reg)
++	deny(receiverRequest("/v2/alert", alertBody, "primary", reg.Revision), 503)
++	reg.Devices[1].ID = "primary"
++	installReceivers(t, reg)
++	deny(request(), 503)
++}
++
++func TestReceiverRefreshAndAPNsErrorPrivacy(t *testing.T) {
++	reg := receiverFixture()
++	file := installReceivers(t, reg)
++	s := testService(t)
++	calls := 0
++	s.client.Transport = testTransport(func(r *http.Request) (*http.Response, error) {
++		calls++
++		if r.URL.Path != "/3/device/"+reg.Devices[0].Config.Token {
++			t.Fatal("stale token")
++		}
++		return &http.Response{StatusCode: 410, Header: http.Header{"Apns-Id": {"private-id"}}, Body: io.NopCloser(strings.NewReader(`{"reason":"private-reason"}`))}, nil
++	})
++	post := func(revision string, want int) {
++		w := httptest.NewRecorder()
++		s.ServeHTTP(w, receiverRequest("/v2/call", callBody, "primary", revision))
++		if w.Code != want || strings.Contains(w.Body.String(), "private") {
++			t.Fatal("status or redaction incorrect")
++		}
++	}
++	prev := reg.Revision
++	post(prev, 410)
++	reg.Revision = strings.Repeat("ac", 16)
++	reg.Devices[0].Config.Token = strings.Repeat("43be", 16)
++	b, _ := json.Marshal(reg)
++	if err := os.WriteFile(file+".new", b, 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Rename(file+".new", file); err != nil {
++		t.Fatal(err)
++	}
++	post(prev, 503)
++	post(reg.Revision, 410)
++	if calls != 2 {
++		t.Fatal("wrong APNs delivery count")
++	}
++}
 diff --git a/go/internal/push/server.go b/go/internal/push/server.go
-index 3e6cd1c..cece63c 100644
+index 3e6cd1c..355fe70 100644
 --- a/go/internal/push/server.go
 +++ b/go/internal/push/server.go
-@@ -148,7 +148,7 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+@@ -148,7 +148,8 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
  		apiError(w, http.StatusUnauthorized, "unauthorized", "authorization")
  		return
  	}
 -	if r.URL.Path != "/v1/call" && r.URL.Path != "/v1/message" {
-+	if r.URL.Path != "/v1/call" && r.URL.Path != "/v1/message" && r.URL.Path != "/v1/alert" {
++	v2 := r.URL.Path == "/v2/call" || r.URL.Path == "/v2/alert"
++	if !v2 && r.URL.Path != "/v1/call" && r.URL.Path != "/v1/message" && r.URL.Path != "/v1/alert" {
  		apiError(w, http.StatusNotFound, "endpoint not found", "request")
  		return
  	}
-@@ -188,11 +188,18 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+@@ -168,7 +169,7 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	var encoded []byte
+ 	var err error
+ 	pushType := "voip"
+-	if r.URL.Path == "/v1/call" {
++	if r.URL.Path == "/v1/call" || r.URL.Path == "/v2/call" {
+ 		if s.call == nil {
+ 			apiError(w, http.StatusServiceUnavailable, "call target is not configured", "configuration")
+ 			return
+@@ -178,6 +179,10 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 			return
+ 		}
+ 		c = *s.call
++		if v2 && !selectReceiver(r, &c) {
++			apiError(w, http.StatusServiceUnavailable, "receiver unavailable", "configuration")
++			return
++		}
+ 		c.CallerURI, c.CallerName, c.CallID = input.CallerURI, input.CallerName, input.CallID
+ 		var body PushPayload
+ 		var secret []byte
+@@ -188,11 +193,22 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
  		if err == nil {
  			encoded, err = encodeCall(c, body)
  		}
@@ -113,26 +550,30 @@ index 3e6cd1c..cece63c 100644
 +	} else if s.message == nil {
 +		apiError(w, http.StatusServiceUnavailable, "message target is not configured", "configuration")
 +		return
-+	} else if r.URL.Path == "/v1/alert" {
++	} else if r.URL.Path == "/v1/alert" || r.URL.Path == "/v2/alert" {
 +		var input nativeAlert
 +		if !decodeRequest(w, r, &input) {
++			return
++		}
++		c = *s.message
++		if v2 && !selectReceiver(r, &c) {
++			apiError(w, http.StatusServiceUnavailable, "receiver unavailable", "configuration")
  			return
  		}
-+		c = *s.message
 +		pushType = "alert"
 +		encoded, err = input.payload()
 +	} else {
  		var input messageRequest
  		if !decodeRequest(w, r, &input) {
  			return
-@@ -227,6 +234,17 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+@@ -227,6 +243,17 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
  	var output bytes.Buffer
  	err = sendAuthorized(r.Context(), c, encoded, pushType, jwt, &output, s.client)
  	var result APNsResult
-+	if r.URL.Path == "/v1/alert" {
++	if v2 || r.URL.Path == "/v1/alert" {
 +		// Never reflect upstream diagnostics that might contain preview text.
 +		if json.Unmarshal(output.Bytes(), &result) != nil || result.Status < 200 || result.Status >= 600 {
-+			apiError(w, http.StatusBadGateway, "alert delivery failed", "apns")
++			apiError(w, http.StatusBadGateway, "push delivery failed", "apns")
 +			return
 +		}
 +		w.Header().Set("Content-Type", "application/json")

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -16,9 +17,10 @@ import (
 )
 
 const (
-	realm         = "VoCat"
-	nonceLifetime = 10 * time.Minute
-	nonceLimit    = 128
+	realm                   = "VoCat"
+	nonceLifetime           = 10 * time.Minute
+	nonceLimit              = 128
+	maxBindingsPerExtension = 16
 )
 
 type nonce struct {
@@ -94,7 +96,14 @@ func (e *Endpoint) register(req *sip.Request, tx sip.ServerTransaction) {
 		return
 	}
 
-	active := e.registrationLocked(extension, now)
+	regs := e.registrationsLocked(extension, now)
+	index := slices.IndexFunc(regs, func(reg *registration) bool {
+		return reg.binding.peer == peer && reg.binding.flow == flow
+	})
+	var active *registration
+	if index >= 0 {
+		active = regs[index]
+	}
 	callID, sequence := req.CallID().Value(), req.CSeq().SeqNo
 	if contact != nil && active != nil && active.callID == callID && active.cseq >= sequence {
 		e.mu.Unlock()
@@ -103,31 +112,48 @@ func (e *Endpoint) register(req *sip.Request, tx sip.ServerTransaction) {
 	}
 	switch {
 	case contact == nil:
-		// Return current contact without changing a registration query.
+		// Authenticated query. No registration is changed.
 	case interval == 0:
-		if active != nil && active.binding.peer == peer && active.binding.flow == flow {
-			delete(e.bindings, extension)
-			active = nil
+		// A phone signing out (including Contact: *) must not log out
+		// sibling handsets on the same extension.
+		if active != nil {
+			regs = slices.Delete(regs, index, index+1)
 		}
 	default:
 		user := contactUser(contact, extension)
 		binding := Binding{IP: peer.Addr(), extension: extension, peer: peer, user: user, flow: flow, sipTLS: e.sipOverTLS(req), registeredAt: now}
-		if active != nil && active.binding.peer == peer && active.binding.flow == flow && active.binding.user == user && active.binding.sipTLS == binding.sipTLS {
-			binding = active.binding
-		}
-		active = &registration{
-			binding: binding,
-			contact: contact.Clone(),
-			expiry:  now.Add(time.Duration(interval) * time.Second), callID: callID, cseq: sequence,
+		fresh := &registration{binding: binding, contact: contact.Clone(), expiry: now.Add(time.Duration(interval) * time.Second), callID: callID, cseq: sequence}
+		if active != nil && active.binding.user == user && active.binding.sipTLS == binding.sipTLS {
+			fresh.binding = active.binding
+			regs[index] = fresh
+		} else {
+			if active != nil {
+				regs = slices.Delete(regs, index, index+1)
+			}
+			if len(regs) >= maxBindingsPerExtension {
+				e.mu.Unlock()
+				e.respond(req, tx, 403, "Registration Limit")
+				return
+			}
+			regs = slices.Insert(regs, 0, fresh)
 		}
 		if flow != nil {
 			flow.registered.Store(true)
 		}
-		e.bindings[extension] = active
 	}
-	if active != nil {
-		header := active.contact.Clone()
-		left := (active.expiry.Sub(now) + time.Second - 1) / time.Second
+	if len(regs) == 0 {
+		delete(e.bindings, extension)
+	} else {
+		e.bindings[extension] = regs
+	}
+	// Keep a normal refresh or sign-out specific to the requesting flow.
+	// Explicit queries return all bindings in newest-first order.
+	for _, reg := range regs {
+		if contact != nil && (reg.binding.peer != peer || reg.binding.flow != flow) {
+			continue
+		}
+		header := reg.contact.Clone()
+		left := (reg.expiry.Sub(now) + time.Second - 1) / time.Second
 		header.Params.Add("expires", strconv.FormatInt(int64(left), 10))
 		response.AppendHeader(header)
 	}

@@ -19,6 +19,9 @@ type YakSMSRef struct {
 	// Unix nanoseconds of the first unconfirmed attempt. A retry is only
 	// eligible on a newer registration. Zero means new, -1 forbids any further SIP write.
 	RetryAfterNS int64
+	// A durable recipient snapshot. Contains opaque subscription IDs only.
+	AlertTargets string
+	AlertOnline  bool
 }
 
 // EnsureYakSMSQueue is opt-in. Keep the main schema version unchanged so
@@ -43,7 +46,19 @@ func (s *Store) EnsureYakSMSQueue(ctx context.Context) error {
 	)`); err != nil {
 		return fmt.Errorf("create Yak SMS retry state: %w", err)
 	}
+	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS yak_sms_alert_targets(
+  sms_id INTEGER PRIMARY KEY REFERENCES yak_sms_queue(sms_id) ON DELETE CASCADE,
+  targets TEXT NOT NULL, alert_online INTEGER NOT NULL CHECK (alert_online IN (0,1))
+ )`); err != nil {
+		return fmt.Errorf("create Yak SMS alert targets: %w", err)
+	}
 	return nil
+}
+
+// UpdateYakTargets checkpoints accepted alerts separately for each receiver.
+func (s *Store) UpdateYakTargets(ctx context.Context, id int64, targets string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE yak_sms_alert_targets SET targets=? WHERE sms_id=?`, targets, id)
+	return err
 }
 
 // YakSMSPendingCount never initializes or prunes the queue while reading settings.
@@ -67,8 +82,13 @@ func (s *Store) QueueYakSMS(ctx context.Context, ref YakSMSRef) error {
 		len(ref.Extension) == 0 || len(ref.Extension) > 16 || strings.Trim(ref.Extension, "0123456789") != "" {
 		return errors.New("invalid Yak SMS reference")
 	}
-	result, err := s.db.ExecContext(ctx, `
-		INSERT INTO yak_sms_queue (sms_id, device_id, extension, revision, alerted, queued_at)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `
+  INSERT INTO yak_sms_queue (sms_id, device_id, extension, revision, alerted, queued_at)
 		SELECT id, device_id, ?, ?, ?, ?
 		FROM sms_messages
 		WHERE id = ? AND device_id = ? AND direction IN ('inbound', 'received')
@@ -78,7 +98,15 @@ func (s *Store) QueueYakSMS(ctx context.Context, ref YakSMSRef) error {
 	if err != nil {
 		return fmt.Errorf("queue Yak SMS: %w", err)
 	}
-	return requireAffected(result)
+	if err := requireAffected(result); err != nil {
+		return err
+	}
+	if ref.AlertTargets != "" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO yak_sms_alert_targets(sms_id, targets, alert_online) VALUES (?,?,?) ON CONFLICT(sms_id) DO NOTHING`, ref.ID, ref.AlertTargets, boolInt(ref.AlertOnline)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) PendingYakSMS(ctx context.Context) ([]YakSMSRef, error) {
@@ -113,8 +141,8 @@ func (s *Store) PendingYakSMSWithPolicy(ctx context.Context, p YakSMSReplayPolic
 		return nil, fmt.Errorf("prune Yak SMS queue: %w", err)
 	}
 	rows, err := tx.QueryContext(ctx, `
-		SELECT q.sms_id, q.device_id, q.extension, q.revision, q.alerted, COALESCE(u.retry_after_ns,0)
-		FROM yak_sms_queue q LEFT JOIN yak_sms_unconfirmed u ON u.sms_id=q.sms_id
+		SELECT q.sms_id, q.device_id, q.extension, q.revision, q.alerted, COALESCE(u.retry_after_ns,0), COALESCE(t.targets,''), COALESCE(t.alert_online,0)
+		FROM yak_sms_queue q LEFT JOIN yak_sms_unconfirmed u ON u.sms_id=q.sms_id LEFT JOIN yak_sms_alert_targets t ON t.sms_id=q.sms_id
 		ORDER BY q.sms_id`)
 	if err != nil {
 		return nil, fmt.Errorf("query Yak SMS queue: %w", err)
@@ -123,7 +151,7 @@ func (s *Store) PendingYakSMSWithPolicy(ctx context.Context, p YakSMSReplayPolic
 	var refs []YakSMSRef
 	for rows.Next() {
 		var ref YakSMSRef
-		if err := rows.Scan(&ref.ID, &ref.DeviceID, &ref.Extension, &ref.Revision, &ref.Alerted, &ref.RetryAfterNS); err != nil {
+		if err := rows.Scan(&ref.ID, &ref.DeviceID, &ref.Extension, &ref.Revision, &ref.Alerted, &ref.RetryAfterNS, &ref.AlertTargets, &ref.AlertOnline); err != nil {
 			return nil, fmt.Errorf("scan Yak SMS reference: %w", err)
 		}
 		refs = append(refs, ref)

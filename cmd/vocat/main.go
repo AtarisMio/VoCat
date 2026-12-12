@@ -705,6 +705,9 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 	if err != nil {
 		return err
 	}
+	if err := yakPushSettings.ServeCallback(pollContext, strings.TrimSpace(os.Getenv("VOCAT_YAK_CALLBACK_LISTEN"))); err != nil {
+		return fmt.Errorf("start Yak callback listener: %w", err)
+	}
 	switchESIM = handler.SwitchESIMProfile
 	notifyIncomingCall := func(ctx context.Context, call ims.ReceivedCall) error {
 		sipExtension.Incoming(call.DeviceID, call.CallID, call.Caller)

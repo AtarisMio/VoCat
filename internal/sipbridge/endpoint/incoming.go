@@ -38,8 +38,8 @@ func (e *Endpoint) receiveInvite(req *sip.Request, tx sip.ServerTransaction) {
 	extension := req.From().Address.User
 	now := time.Now()
 	e.mu.Lock()
-	active := e.registrationLocked(extension, now)
-	if active == nil || active.binding.peer != peer || active.binding.flow != registrationTLSFlow(tx) {
+	active := e.flowLocked(extension, peer, registrationTLSFlow(tx), now)
+	if active == nil {
 		e.mu.Unlock()
 		e.respond(req, tx, 403, "Forbidden")
 		return

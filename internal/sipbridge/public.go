@@ -18,6 +18,7 @@ type mediaRoute struct {
 	listen          netip.AddrPort
 	publicInterface string
 	secure          bool
+	deferPublicBind bool
 }
 
 func (l *listenerSettings) mediaRoute() mediaRoute {
@@ -45,6 +46,9 @@ func (r mediaRoute) openWith(peer netip.Addr, address func(string) (netip.Addr, 
 	ip, err := address(r.publicInterface)
 	if err != nil {
 		return nil, err
+	}
+	if r.deferPublicBind {
+		return media.PreparePublicSecure(r.listen.Addr(), peer, ip, r.listen.Port())
 	}
 	return media.OpenPublicSecure(r.listen.Addr(), peer, ip, r.listen.Port())
 }

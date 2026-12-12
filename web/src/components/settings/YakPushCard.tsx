@@ -7,6 +7,7 @@ import { Textarea } from "../ui/Input";
 import { Switch } from "../ui/Switch";
 import { sipAccounts, type SIPSettings } from "./sipAccounts";
 import { CardDecor, CardIcon, CardTitle } from "./Cards";
+import { YakPushDevices } from "./YakPushDevices";
 import { YakReplaySettings } from "./YakReplaySettings";
 
 type YakPushStatus = {
@@ -81,6 +82,8 @@ export function YakPushCard({ sipSettings }: { sipSettings: SIPSettings | null }
   const [configJSON, setConfigJSON] = useState("");
   const [callsEnabled, setCallsEnabled] = useState(true);
   const [smsEnabled, setSMSEnabled] = useState(true);
+  const [previewEnabled, setPreviewEnabled] = useState(false);
+  const [deviceRevision, setDeviceRevision] = useState(0);
   const [reload, setReload] = useState(0);
   const [loadFailed, setLoadFailed] = useState(false);
   const [saveError, setSaveError] = useState("");
@@ -163,6 +166,7 @@ export function YakPushCard({ sipSettings }: { sipSettings: SIPSettings | null }
       });
       setStatus(result);
       setConfigJSON("");
+      setDeviceRevision(n => n + 1);
       setCallsEnabled(result.callsEnabled);
       setSMSEnabled(result.smsEnabled);
     } catch (error) {
@@ -222,6 +226,7 @@ export function YakPushCard({ sipSettings }: { sipSettings: SIPSettings | null }
               {t(stateLabels[status.state])}
             </p>
             {!secure ? <p role="alert" className="text-sm text-amber-800 dark:text-amber-300">{t("请通过 HTTPS 打开 VoCat，再输入或保存推送配置。")}</p> : null}
+            <h3 className="font-semibold text-gray-900 dark:text-gray-100">{t("主设备配置与推送总开关")}</h3>
             {maskedConfig && (
               <div className="space-y-2 rounded-lg border border-gray-200 p-3 dark:border-white/10">
                 <h3 className="text-sm font-medium text-gray-700 dark:text-gray-200">{t("已保存的配置（脱敏）")}</h3>
@@ -240,7 +245,7 @@ export function YakPushCard({ sipSettings }: { sipSettings: SIPSettings | null }
               <Textarea id="yak-push-json" aria-describedby="yak-push-json-hint" value={configJSON} onChange={(event) => setConfigJSON(event.target.value)}
                 disabled={disabled} className="font-mono" rows={5} autoComplete="off" autoCapitalize="none" spellCheck={false} />
               <p id="yak-push-json-hint" className="text-xs text-gray-500 dark:text-gray-400">
-                {t(status.configured ? "配置已保存。留空继续使用原配置，或粘贴新 JSON 替换。" : "在 YakPhone 的自建推送设置中复制完整的导出 JSON，再粘贴到此处。")}
+                {t(status.configured ? "留空保留主设备凭据。更换凭据后，请重新复制回调地址并在 YakPhone 中更新。" : "在 YakPhone 的自建推送设置中复制完整的导出 JSON，再粘贴到此处。")}
               </p>
             </div>
             <div className="flex flex-wrap gap-x-8 gap-y-3 text-sm text-gray-700 dark:text-gray-200">
@@ -253,7 +258,7 @@ export function YakPushCard({ sipSettings }: { sipSettings: SIPSettings | null }
                 <span>{t("短信提醒")}</span>
               </div>
             </div>
-            <p className="text-xs text-gray-500 dark:text-gray-400">{t("开启短信提醒后，每张卡的短信原文会通过 TLS 投递到对应的 SIP 分机。分机离线时，手机会收到锁屏提醒。")}</p>
+            <p className="text-xs text-gray-500 dark:text-gray-400">{t("来电唤醒和短信提醒是所有设备的总开关。短信原文通过 TLS 投递到收件卡对应的 SIP 分机。")}</p>
             {saveError ? <p role="alert" className="text-sm text-red-700 dark:text-red-300">{t(saveError)}</p> : null}
             <Button type="submit" variant="primary" loading={saving} disabled={disabled || !hasConfiguration}>{t("保存 YakPhone 推送配置")}</Button>
             <div className="space-y-2 border-t border-gray-200 pt-4 dark:border-white/10">
@@ -287,7 +292,11 @@ export function YakPushCard({ sipSettings }: { sipSettings: SIPSettings | null }
             </div>
           </form>
         )}
-        {secure && status?.available && <YakReplaySettings />}
+        {secure && status?.available && status.configured && (
+          <YakPushDevices accounts={accounts} revision={deviceRevision}
+            gates={{ callsEnabled: status.callsEnabled, smsEnabled: status.smsEnabled, previewBody: previewEnabled }} />
+        )}
+        {secure && status?.available && <YakReplaySettings onPreviewChange={setPreviewEnabled} />}
       </div>
     </section>
   );

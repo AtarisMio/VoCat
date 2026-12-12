@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -429,7 +430,7 @@ type sipPhone struct {
 }
 
 func dialExtension(ctx context.Context, service *endpoint.Endpoint, extension string, route mediaRoute, caller, pushHost string, push *yakpush.Client, settings *yakpush.Settings, logger *slog.Logger) (phoneLeg, error) {
-	if settings != nil && !settings.AllowsCalls() {
+	if settings != nil && !settings.CanWake(extension) {
 		push = nil
 	}
 	if push != nil {
@@ -439,14 +440,12 @@ func dialExtension(ctx context.Context, service *endpoint.Endpoint, extension st
 				logger.Warn("could not generate a Yak call notification ID", "error", err)
 				return
 			}
-			notify := func() error {
-				return push.NotifyCall(ctx, pushURI(caller, pushHost), hex.EncodeToString(identifier[:]))
-			}
+			uri, id := pushURI(caller, pushHost), hex.EncodeToString(identifier[:])
 			var err error
 			if settings != nil {
-				err = settings.WithCalls(notify)
+				err = settings.NotifyCall(ctx, push, extension, uri, id)
 			} else {
-				err = notify()
+				err = push.NotifyCall(ctx, uri, id)
 			}
 			if err != nil && ctx.Err() == nil {
 				logger.Warn("Yak Phone wake request failed", "error", err)
@@ -454,38 +453,101 @@ func dialExtension(ctx context.Context, service *endpoint.Endpoint, extension st
 		}()
 	}
 
+	return ringHandsets(ctx, service, extension, route, caller, push != nil)
+}
+
+// ringHandsets follows live registrations while the carrier is ringing. Each
+// authenticated flow gets its own INVITE, SDP keys, dialog and cancellation.
+// Only the first usable answer transfers ownership to the carrier bridge.
+func ringHandsets(ctx context.Context, service *endpoint.Endpoint, extension string, route mediaRoute, caller string, waking bool) (phoneLeg, error) {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
+
+	type branch struct {
+		cancel context.CancelFunc
+		failed error
+	}
+	type result struct {
+		binding endpoint.Binding
+		phone   phoneLeg
+		err     error
+	}
+	// A ready leg can only be handed to a live receiver. If another answer
+	// wins, the worker closes its own dialog, even for simultaneous 200s.
+	answers := make(chan result)
+	attempts := make(map[endpoint.Binding]*branch)
+	route.deferPublicBind = true
+	// A registered phone may decline before another wakes via PushKit.
+	const wakeGrace = 4 * time.Second
+	graceUntil := time.Now().Add(wakeGrace)
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		binding, ok := service.LookupExtension(extension)
-		if !ok {
-			if push == nil {
-				return nil, errUnregistered
+		live := service.LookupExtensions(extension)
+		for binding, attempt := range attempts {
+			if !slices.Contains(live, binding) {
+				attempt.cancel()
+				delete(attempts, binding)
 			}
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-ticker.C:
+		}
+		var failure error
+		var pending bool
+		for _, binding := range live {
+			if previous := attempts[binding]; previous != nil {
+				if previous.failed == nil {
+					pending = true
+				} else if failure == nil || !errors.Is(previous.failed, endpoint.ErrDeclined) {
+					failure = previous.failed
+				}
 				continue
 			}
+			pending = true
+			leg, cancel := context.WithCancel(ctx)
+			attempts[binding] = &branch{cancel: cancel}
+			go func() {
+				phone, err := dialBinding(leg, service, binding, route, caller)
+				select {
+				case answers <- result{binding, phone, err}:
+				case <-leg.Done():
+					if phone != nil {
+						_ = phone.Close()
+					}
+				}
+			}()
 		}
-		attempt, cancel := context.WithCancel(ctx)
-		if push != nil {
-			go cancelOnNewBinding(attempt, cancel, service, extension, binding)
+		if !pending {
+			if failure != nil && (!waking || !time.Now().Before(graceUntil)) {
+				return nil, failure
+			}
+			if !waking {
+				return nil, errUnregistered
+			}
 		}
-		phone, err := dialBinding(attempt, service, binding, route, caller)
-		cancel()
-		if err == nil || errors.Is(err, endpoint.ErrDeclined) || push == nil {
-			return phone, err
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-service.Done():
+			return nil, errUnregistered
+		case <-ticker.C:
+		case answer := <-answers:
+			attempt := attempts[answer.binding]
+			if attempt != nil {
+				attempt.cancel()
+				attempt.failed = answer.err
+			}
+			if answer.phone != nil {
+				if attempt != nil && ctx.Err() == nil && slices.Contains(service.LookupExtensions(extension), answer.binding) && !channelClosed(answer.phone.Done()) {
+					return answer.phone, nil
+				}
+				go answer.phone.Close()
+				if attempt != nil {
+					attempt.failed = errUnregistered
+				}
+			}
 		}
-		if current, active := service.LookupExtension(extension); active && current == binding {
-			return nil, err
-		}
-		// A sleeping handset may register on a new transport address after
-		// waking. Run a fresh INVITE while the carrier is still ringing.
 	}
 }
 
@@ -500,23 +562,6 @@ func sipSender(sender string) string {
 		sender = "anonymous"
 	}
 	return sender
-}
-
-func cancelOnNewBinding(ctx context.Context, cancel context.CancelFunc, service *endpoint.Endpoint, extension string, previous endpoint.Binding) {
-	ticker := time.NewTicker(pollInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			current, ok := service.LookupExtension(extension)
-			if !ok || current != previous {
-				cancel()
-				return
-			}
-		}
-	}
 }
 
 func dialBinding(ctx context.Context, service *endpoint.Endpoint, binding endpoint.Binding, route mediaRoute, caller string) (phoneLeg, error) {

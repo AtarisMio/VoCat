@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -144,6 +145,18 @@ func (d *yakSMSDispatcher) tick(ctx context.Context) error {
 			route := d.router.SMSRoute(msg.DeviceID, revision)
 			if route.Extension != "" {
 				ref := store.YakSMSRef{ID: msg.ID, DeviceID: msg.DeviceID, Extension: route.Extension, Revision: route.Revision}
+				if d.s.yakPushSettings.Multi() {
+					targets, multi, err := d.s.yakPushSettings.AlertTargets(route.Extension)
+					if err != nil {
+						return err
+					}
+					snapshot, err := json.Marshal(targets)
+					if err != nil {
+						return err
+					}
+					ref.AlertTargets = string(snapshot)
+					ref.AlertOnline = multi && len(targets) > 0
+				}
 				if err := db.QueueYakSMS(ctx, ref); err == nil {
 					refs = append(refs, ref)
 				} else if !errors.Is(err, store.ErrNotFound) {
@@ -227,7 +240,17 @@ func (d *yakSMSDispatcher) flush(ctx context.Context, refs []store.YakSMSRef, ba
 			}
 			var deferred *endpoint.MessageDeferred
 			switch {
-			case deliveryErr == nil:
+			case deliveryErr == nil, errors.Is(deliveryErr, errYakMessageRejected):
+				// Only a successful one-device chat delivery replaces an alert.
+				if (ref.AlertOnline || deliveryErr != nil) && !ref.Alerted {
+					if err := db.MarkYakSMSAlertOnly(ctx, ref.ID); err != nil {
+						d.removeID = ref.ID
+						return err
+					}
+					ref.RetryAfterNS = -1
+					alerts = append(alerts, ref)
+					continue
+				}
 			case errors.Is(deliveryErr, sipbridge.ErrSMSNotReady):
 				return nil
 			case errors.As(deliveryErr, &deferred), errors.Is(deliveryErr, endpoint.ErrMessageOffline):
@@ -296,14 +319,28 @@ func (d *yakSMSDispatcher) sendAlerts(ctx context.Context, refs []store.YakSMSRe
 	// alert. Give SIP another turn between slow batches.
 	deadline := time.Now().Add(3 * time.Second)
 	for _, ref := range refs {
-		if !d.policy.AllowsPreview(ref.ID) {
+		if ref.AlertTargets == "" && d.s.yakPushSettings.Multi() {
+			// Legacy queue records were accepted before receiver enrollment.
+			// Never disclose their contents to a newly imported device.
+			if err := finish(ref); err != nil {
+				return err
+			}
+			continue
+		}
+		if ref.AlertTargets == "" && !d.policy.AllowsPreview(ref.ID) {
 			generic = append(generic, ref)
 			continue
 		}
 		if time.Now().After(deadline) {
 			break
 		}
-		if err := d.preview(ctx, ref, routes[ref.DeviceID]); err != nil {
+		var err error
+		if ref.AlertTargets != "" {
+			err = d.sendTargets(ctx, ref, routes[ref.DeviceID])
+		} else {
+			err = d.preview(ctx, ref, routes[ref.DeviceID])
+		}
+		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, sipbridge.ErrSMSNotReady) {
 				return err
 			}
@@ -337,22 +374,91 @@ func (d *yakSMSDispatcher) preview(ctx context.Context, ref store.YakSMSRef, rou
 	if len(d.s.yakSMSReplayWake) > 0 {
 		return sipbridge.ErrSMSNotReady
 	}
-	msg, err := d.sourceSMS(ctx, ref)
+	title, body, err := d.alertText(ctx, ref)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
+	return d.router.PreviewSMS(ctx, route, title, body)
+}
+
+func (d *yakSMSDispatcher) alertText(ctx context.Context, ref store.YakSMSRef) (string, string, error) {
+	msg, err := d.sourceSMS(ctx, ref)
+	if err != nil {
+		return "", "", err
+	}
 	device, err := d.s.store.Device(ctx, ref.DeviceID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return err
+		return "", "", err
 	}
-	// Never look up a different device by IMEI, or expose hardware identifiers
-	// as a fallback when a card lacks a display name.
+	// Do not fall back to hardware identifiers.
 	label := firstNonEmpty(yakTitlePart(device.Name), "分机 "+ref.Extension)
 	sender := firstNonEmpty(yakTitlePart(msg.Peer), "未知发件人")
-	return d.router.PreviewSMS(ctx, route, label+" · "+sender, smsdecode.Preview(msg.Body))
+	return label + " · " + sender, smsdecode.Preview(msg.Body), nil
+}
+
+var errYakMessageRejected = errors.New("Yak rejected SIP message")
+
+type yakTargetRouter interface {
+	TargetSMS(context.Context, sipbridge.SMSRoute, yakpush.AlertTarget, string, string) error
+}
+
+// Snapshot recipients at intake. Recheck opt-outs and the account again at
+// delivery, and checkpoint each success even if another receiver is down.
+func (d *yakSMSDispatcher) sendTargets(ctx context.Context, ref store.YakSMSRef, route sipbridge.SMSRoute) error {
+	router, ok := d.router.(yakTargetRouter)
+	if !ok || !d.s.yakPushSettings.Multi() {
+		return sipbridge.ErrSMSNotReady
+	}
+	var pending []yakpush.AlertTarget
+	if err := json.Unmarshal([]byte(ref.AlertTargets), &pending); err != nil {
+		return err
+	}
+	var firstErr error
+	for i := 0; i < len(pending); {
+		target := pending[i]
+		err := d.sendTarget(ctx, ref, route, target, router)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, sipbridge.ErrSMSNotReady) {
+				return err
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			i++
+			continue
+		}
+		pending = append(pending[:i], pending[i+1:]...)
+		raw, err := json.Marshal(pending)
+		if err != nil {
+			return err
+		}
+		if err := d.s.store.UpdateYakTargets(ctx, ref.ID, string(raw)); err != nil {
+			return err
+		}
+	}
+	return firstErr
+}
+
+func (d *yakSMSDispatcher) sendTarget(ctx context.Context, ref store.YakSMSRef, route sipbridge.SMSRoute, target yakpush.AlertTarget, router yakTargetRouter) error {
+	d.s.yakSMSPolicyMu.Lock()
+	defer d.s.yakSMSPolicyMu.Unlock()
+	if len(d.s.yakSMSReplayWake) > 0 {
+		return sipbridge.ErrSMSNotReady
+	}
+	title, body, err := d.alertText(ctx, ref)
+	if err != nil {
+		return err
+	}
+	if !d.policy.AllowsPreview(ref.ID) || !target.Preview {
+		title, body = "", ""
+	}
+	return router.TargetSMS(ctx, route, target, title, body)
 }
 
 func yakTitlePart(value string) string {
@@ -446,5 +552,7 @@ func (d *yakSMSDispatcher) deliver(ctx context.Context, ref store.YakSMSRef, rou
 		}
 		return err
 	}
-	return nil
+	// A permanent rejection must not suppress the subscribed system alert.
+	// Do not try the same chat write again on a different registered flow.
+	return errYakMessageRejected
 }

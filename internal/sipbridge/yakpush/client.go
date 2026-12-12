@@ -25,10 +25,11 @@ const (
 )
 
 type Client struct {
-	token  string
-	origin string
-	apiKey string
-	http   *http.Client
+	receiverID, receiverRevision string
+	token                        string
+	origin                       string
+	apiKey                       string
+	http                         *http.Client
 }
 
 // New configures the managed call relay with the opaque Push Token from YakPhone.
@@ -186,7 +187,19 @@ func partyName(partyURI string) (string, error) {
 	return party.User, nil
 }
 
+func (c *Client) forReceiver(id, revision string) *Client {
+	clone := *c
+	clone.receiverID, clone.receiverRevision = id, revision
+	return &clone
+}
+
 func (c *Client) post(ctx context.Context, target string, payload any) error {
+	if c.receiverID != "" {
+		if !c.SupportsMessage() || (target != c.origin+"/v1/call" && target != c.origin+"/v1/alert") {
+			return ErrReceiver
+		}
+		target = c.origin + "/v2/" + strings.TrimPrefix(target, c.origin+"/v1/")
+	}
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return errors.New("could not encode YakPhone push request")
@@ -196,6 +209,10 @@ func (c *Client) post(ctx context.Context, target string, payload any) error {
 		return errors.New("could not create YakPhone push request")
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if c.receiverID != "" {
+		req.Header.Set("X-VoCat-Receiver", c.receiverID)
+		req.Header.Set("X-VoCat-Revision", c.receiverRevision)
+	}
 	if c.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	}

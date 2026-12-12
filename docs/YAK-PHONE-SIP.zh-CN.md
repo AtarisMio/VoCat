@@ -47,6 +47,9 @@ EC20 的普通蜂窝来电使用模块的 USB 声卡。VoWiFi 来电使用已注
 | `VOCAT_YAK_PUSH_URL` | 可选。自建 YakPhone Push 服务地址，例如 `http://127.0.0.1:8787` |
 | `VOCAT_YAK_PUSH_API_KEY_FILE` | 自建推送服务 API 密钥的文件路径 |
 | `VOCAT_YAK_PUSH_SETTINGS_DIR` | 可选。启用网页配置，与本机中继的管理进程共享此绝对目录，权限设为 `0700` |
+| `VOCAT_YAK_PUSH_RECEIVERS` | 设为 `1` 启用多个接收设备，需先更新自建中继 |
+| `VOCAT_YAK_CALLBACK_ORIGIN` | 可选，例如 `https://push.example.org:54443`。不带路径、尾部斜杠或密钥。设置后同时启用多设备 |
+| `VOCAT_YAK_CALLBACK_LISTEN` | 仅用于上报，与上项成对配置，例如 `127.0.0.1:18789`。只允许回环监听 |
 | `VOCAT_YAK_SMS_ENABLED` | `1` 启用按分机投递新短信和离线提醒，需 SIP TLS 与自建中继 |
 
 默认只允许配置的 IPv4 内网网段访问 SIP 服务。TLS 模式只监听 TCP，媒体通过 UDP 传输 SRTP。旧部署可以用 `VOCAT_SIP_TRANSPORT=udp` 在局域网运行明文 SIP 和 RTP。客户端证书的签发 CA 与服务端证书链相互独立。
@@ -92,13 +95,24 @@ YakPhone 拨出语音通话时，VoCat 支持 `RTP/SAVP` 和带 SDES 密钥的 `
 
 在 YakPhone 的通知设置里启用自建推送并复制导出的完整 JSON。通过 HTTPS 打开 VoCat，进入「系统设置 → YakPhone 自建推送」，粘贴配置，按需开启「来电唤醒」和「短信提醒」，然后保存。更改开关时，输入框留空会继续使用已保存的配置。两个开关都关闭时，VoCat 停止推送。
 
-页面会显示脱敏后的已保存配置。选择「测试分机」后，「发送测试消息」通过 TLS 向该分机发送一条固定的 SIP 消息，需保持 YakPhone 在前台并注册该账号。「拨打测试电话」使用同一分机，接听后会播放短提示音并自动挂断。「测试锁屏提醒」按已保存的设置发送一条示例短信预览或通用通知，不读取真实短信，也不向会话写入内容。这些操作不使用运营商短信或语音线路。
+页面会显示脱敏后的已保存配置。选择「测试分机」后，「发送测试消息」通过 TLS 向该分机发送一条固定的 SIP 消息，需保持 YakPhone 在前台并注册该账号。「拨打测试电话」使用同一分机，接听后会播放短提示音并自动挂断。「测试锁屏提醒」向主设备发送一条示例短信预览或通用通知，不读取真实短信，也不向会话写入内容。这些操作不使用运营商短信或语音线路。
+
+### 多台 Apple 设备与 Token 上报
+
+1. 先升级[自建中继](../contrib/yakphone-push/README.md)。在中继进程设置 `VOCAT_YAK_RECEIVERS_FILE`，指向 VoCat 设置目录中的 `receivers.json`。在 VoCat 进程设置 `VOCAT_YAK_PUSH_RECEIVERS=1`。首次启动时，原有配置成为主设备。设备列表最多包含 16 台。此文件包含密钥，权限须为 `0600`，不要将它放到静态资源或公开备份中。
+2. 如需自动更新来电 Token，设置上表两个回调变量，并按 [nginx 示例](../contrib/yakphone-push/callback.nginx.conf.example) 配置独立的 HTTPS 端口。请替换域名、证书路径和端口。原生部署让代理与 VoCat 共用主机回环地址，容器部署可使用主机网络或共享网络命名空间。中继需能读取同一私有目录，请挂载整个目录，避免原子替换文件后读取旧配置。
+3. 仅放行回调端口的 TCP 流量，保持管理页面、回调后端和中继仅供内部使用。回调代理只转发指定路径的 POST，限制请求大小和频率。关闭代理、上游网关和监控中的 URL、请求体记录。根地址和无效回调返回 404。
+4. 通过内网 HTTPS 登录「系统设置 → YakPhone 自建推送 → Apple 接收设备」。已有手机可直接复制主设备回调。为其他手机或平板选择「添加接收设备」，粘贴该设备自己的完整 JSON，选择来电唤醒、短信提醒、锁屏正文和订阅分机。分机列表留空表示订阅全部分机。总开关也需要开启。新增设备默认关闭正文预览。
+5. 为每台设备单独「生成并复制回调地址」，粘贴到对应 YakPhone 的「我的 → Token 上报 → 回调 URL」。保存后点「发送当前 Token」，刷新 VoCat 查看最近上报时间。上报只接受 `application/json` 的单个 `voip_token` 字段，不会改变短信订阅或重置待发队列。更换 `alert_token` 或 `push_secret` 时请重新导入该设备的 JSON，再复制新的地址。
+6. 地址本身包含该设备更新来电 Token 所需的密钥。不要分享、截图、贴进公共测试工具或在不同设备之间复用。泄露时选择「重置并复制」或「撤销回调」。撤销后保留已保存的推送配置。移除附加设备会同时停止其推送和回调。
+
+同一分机最多同时保留 16 条 SIP 注册连接。各已注册客户端可同时响铃，第一个成功接听的客户端获得通话，其他分支结束。来电唤醒按每台接收设备的订阅和密钥单独发送。推送设置只控制系统通知与后台唤醒。如需停止某台设备接听或接收分机会话，请在该设备上停用对应的 SIP 账号。
 
 ### 按收信分机投递短信
 
 开启「短信提醒」后，每张卡收到的新短信都按设备绑定的分机投递。VoCat 通过该分机注册时的 TLS 连接发送 SIP MESSAGE，保留原发件号码和普通短信正文。无法用于 SIP 地址的发件人显示为 anonymous。无绑定、未启用或仅使用明文 UDP 的分机不转发。请确保同一部手机上各分机使用不同的 Contact 用户名。
 
-[官方推送接口](https://github.com/HaoQiUK/yakphone-push/blob/e03d45d7d6c02a68369a6b572f7c9845497ac836/go/internal/push/server.go) 没有收件分机字段。离线提醒需要给自建中继安装 [纯提醒补丁](../contrib/yakphone-push/README.md)。所有分机共用同一部手机的 `alert_token`。通知只包含 [Apple 系统提醒字段](https://developer.apple.com/documentation/usernotifications/generating-a-remote-notification)，不携带 Yak 会话数据。在线分机已确认收到的短信不再单独发送 APNs 提醒。未安装补丁时，离线提醒不可用，VoCat 仍会在分机注册后投递原文。VoIP 令牌和来电加密设置保持不变。
+[官方推送接口](https://github.com/HaoQiUK/yakphone-push/blob/e03d45d7d6c02a68369a6b572f7c9845497ac836/go/internal/push/server.go) 没有收件分机字段。离线提醒需要给自建中继安装 [纯提醒补丁](../contrib/yakphone-push/README.md)。每台 Apple 设备使用自己的 `alert_token`。通知只包含 [Apple 系统提醒字段](https://developer.apple.com/documentation/usernotifications/generating-a-remote-notification)，不携带 Yak 会话数据。仅有一台接收设备时，在线分机已确认收到的短信不再另发提醒。多台设备时，各订阅设备都可收到 APNs 提醒，失败时按设备重试。SIP 会话正文只向该分机最新建立的有效连接投递一次，队列按分机确认，不会给每台设备分别补发聊天记录。未安装补丁时，离线提醒不可用，VoCat 仍会在分机注册后投递原文。VoIP 令牌和来电加密设置保持不变。
 
 ### 锁屏预览短信正文
 

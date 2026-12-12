@@ -44,6 +44,7 @@ func (config negotiation) accepts(payload byte) bool {
 // Session is one UDP RTP stream between VoCat and a registered SIP peer.
 type Session struct {
 	conn      *net.UDPConn
+	listen    netip.AddrPort
 	peer      netip.Addr
 	public    netip.AddrPort // mapped address advertised only for public SRTP
 	sessionID uint64
@@ -88,16 +89,46 @@ var sharedIPv4 = netip.MustParsePrefix("100.64.0.0/10")
 // authenticated SIP connection. Its first authenticated audio packet selects
 // the translated return port. No media is sent to a client-supplied SDP address.
 func OpenPublicSecure(local, peer, advertised netip.Addr, port uint16) (*Session, error) {
+	session, err := PreparePublicSecure(local, peer, advertised, port)
+	if err != nil {
+		return nil, err
+	}
+	return session.start()
+}
+
+// PreparePublicSecure creates an independent SDES offer for a ringing leg.
+// All public legs advertise the same forwarded port, but only a leg with a
+// valid SDP answer attempts to bind it. The OS grants one exclusive socket.
+func PreparePublicSecure(local, peer, advertised netip.Addr, port uint16) (*Session, error) {
 	if port == 0 || !netguard.IsPublicIPv4(advertised) || !local.Is4() || !(local.IsPrivate() || local.IsLoopback()) {
 		return nil, errors.New("public SIP media requires a private IPv4 listener, external IPv4 address and fixed port")
 	}
 	if !netguard.IsPublicIPv4(peer) && !(local.IsLoopback() && peer.Is4() && peer.IsLoopback()) {
 		return nil, errors.New("invalid public SIP media peer")
 	}
-	return open(local, peer, netip.AddrPortFrom(advertised, port), true)
+	return prepare(local, peer, netip.AddrPortFrom(advertised, port), true)
 }
 
 func open(local, peer netip.Addr, public netip.AddrPort, secure bool) (*Session, error) {
+	session, err := prepare(local, peer, public, secure)
+	if err != nil {
+		return nil, err
+	}
+	return session.start()
+}
+
+// Called once before publication, or under session.mu on an incoming call.
+func (session *Session) start() (*Session, error) {
+	conn, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(session.listen))
+	if err != nil {
+		return nil, fmt.Errorf("listen for SIP RTP: %w", err)
+	}
+	session.conn = conn
+	go session.receive()
+	return session, nil
+}
+
+func prepare(local, peer netip.Addr, public netip.AddrPort, secure bool) (*Session, error) {
 	if !public.IsValid() {
 		if err := checkLocalPeer(local, peer); err != nil {
 			return nil, err
@@ -110,18 +141,12 @@ func open(local, peer netip.Addr, public netip.AddrPort, secure bool) (*Session,
 			return nil, fmt.Errorf("generate SIP SRTP key: %w", err)
 		}
 	}
-	conn, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(local, public.Port())))
-	if err != nil {
-		return nil, fmt.Errorf("listen for SIP RTP: %w", err)
-	}
-
 	var seed [18]byte
 	if _, err := rand.Read(seed[:]); err != nil {
-		_ = conn.Close()
 		return nil, fmt.Errorf("seed SIP RTP session: %w", err)
 	}
 	session := &Session{
-		conn:      conn,
+		listen:    netip.AddrPortFrom(local, public.Port()),
 		peer:      peer,
 		public:    public,
 		sessionID: binary.BigEndian.Uint64(seed[10:]) >> 1,
@@ -135,7 +160,6 @@ func open(local, peer netip.Addr, public netip.AddrPort, secure bool) (*Session,
 	if public.IsValid() {
 		session.publicReady = make(chan struct{})
 	}
-	go session.receive()
 	return session, nil
 }
 
@@ -226,6 +250,11 @@ func (session *Session) configure(config negotiation) error {
 			return fmt.Errorf("initialize inbound SRTP: %w", err)
 		}
 		session.encrypt, session.decrypt = out, in
+	}
+	if session.conn == nil {
+		if _, err := session.start(); err != nil {
+			return err
+		}
 	}
 	session.config = config
 	if !session.public.IsValid() {
@@ -404,8 +433,12 @@ func parseRTP(packet []byte) (byte, []byte) {
 // Close stops the RTP stream and releases its UDP socket.
 func (session *Session) Close() error {
 	session.closeOnce.Do(func() {
+		session.mu.Lock()
+		defer session.mu.Unlock()
 		close(session.closed)
-		session.closeErr = session.conn.Close()
+		if session.conn != nil {
+			session.closeErr = session.conn.Close()
+		}
 	})
 	return session.closeErr
 }

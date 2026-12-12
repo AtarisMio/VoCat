@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -114,7 +115,7 @@ type Endpoint struct {
 	extension string
 	verifiers map[string]string
 	auth      map[string]nonce
-	bindings  map[string]*registration
+	bindings  map[string][]*registration
 	dialogs   map[string]*Dialog
 }
 
@@ -244,7 +245,7 @@ func Start(ctx context.Context, cfg Config, logger *slog.Logger) (*Endpoint, err
 	ctx, end := context.WithCancel(ctx)
 	e := &Endpoint{
 		address: address, hostname: hostname, transport: transport, sourcePolicy: policy,
-		extension: cfg.Extension, verifiers: verifiers, onInvite: cfg.OnInvite, bindings: make(map[string]*registration),
+		extension: cfg.Extension, verifiers: verifiers, onInvite: cfg.OnInvite, bindings: make(map[string][]*registration),
 		client: client, ctx: ctx, cancel: end, done: make(chan struct{}), logger: logger,
 		auth: make(map[string]nonce), dialogs: make(map[string]*Dialog),
 	}
@@ -285,14 +286,14 @@ func (e *Endpoint) Done() <-chan struct{} { return e.done }
 // Secure reports whether the handset transport uses TLS.
 func (e *Endpoint) Secure() bool { return e.transport == "TLS" }
 
-// Lookup returns the current unexpired handset registration.
+// Lookup returns the newest unexpired registration on the primary extension.
 func (e *Endpoint) Lookup() (Binding, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.lookupLocked(e.extension)
 }
 
-// LookupExtension resolves an exact SIP account. A missing or expired account
+// LookupExtension returns the newest binding for one account. A missing account
 // never falls back to the primary handset.
 func (e *Endpoint) LookupExtension(extension string) (Binding, bool) {
 	e.mu.Lock()
@@ -300,26 +301,58 @@ func (e *Endpoint) LookupExtension(extension string) (Binding, bool) {
 	return e.lookupLocked(extension)
 }
 
+// LookupExtensions snapshots all live transports on one SIP account, newest
+// binding first. A REGISTER refresh neither reorders nor replaces a binding.
+func (e *Endpoint) LookupExtensions(extension string) []Binding {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	regs := e.registrationsLocked(extension, time.Now())
+	bindings := make([]Binding, len(regs))
+	for i, reg := range regs {
+		bindings[i] = reg.binding
+	}
+	return bindings
+}
+
 func (e *Endpoint) current(binding Binding) bool {
-	active, ok := e.LookupExtension(binding.extension)
-	return ok && active == binding
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	reg := e.flowLocked(binding.extension, binding.peer, binding.flow, time.Now())
+	return reg != nil && reg.binding == binding
 }
 
 func (e *Endpoint) lookupLocked(extension string) (Binding, bool) {
-	active := e.registrationLocked(extension, time.Now())
-	if active == nil || e.ctx.Err() != nil {
+	regs := e.registrationsLocked(extension, time.Now())
+	if len(regs) == 0 {
 		return Binding{}, false
 	}
-	return active.binding, true
+	return regs[0].binding, true
 }
 
-func (e *Endpoint) registrationLocked(extension string, now time.Time) *registration {
-	active := e.bindings[extension]
-	if active != nil && (!now.Before(active.expiry) || !e.bindingActive(active.binding)) {
-		delete(e.bindings, extension)
+// Registrations are scoped to an authenticated transport, not the advertised
+// Contact address. Phones behind a NAT often send identical Contacts.
+func (e *Endpoint) flowLocked(extension string, peer netip.AddrPort, flow *tlsFlow, now time.Time) *registration {
+	for _, reg := range e.registrationsLocked(extension, now) {
+		if reg.binding.peer == peer && reg.binding.flow == flow {
+			return reg
+		}
+	}
+	return nil
+}
+
+func (e *Endpoint) registrationsLocked(extension string, now time.Time) []*registration {
+	if e.ctx.Err() != nil {
 		return nil
 	}
-	return active
+	regs := slices.DeleteFunc(e.bindings[extension], func(reg *registration) bool {
+		return !now.Before(reg.expiry) || !e.bindingActive(reg.binding)
+	})
+	if len(regs) == 0 {
+		delete(e.bindings, extension)
+	} else {
+		e.bindings[extension] = regs
+	}
+	return regs
 }
 
 func (e *Endpoint) bindingActive(binding Binding) bool {

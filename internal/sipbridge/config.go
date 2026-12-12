@@ -117,7 +117,17 @@ func yakSettingsFromEnvironment(getenv func(string) string, push *yakpush.Client
 			return nil, fmt.Errorf("VOCAT_YAK_PUSH_HTTPS_PROXY_IP must be a single local IP address")
 		}
 	}
-	return yakpush.OpenSettings(directory, proxyIP)
+	settings, err := yakpush.OpenSettings(directory, proxyIP)
+	if err != nil {
+		return nil, err
+	}
+	origin := strings.TrimSpace(getenv("VOCAT_YAK_CALLBACK_ORIGIN"))
+	if origin != "" || getenv("VOCAT_YAK_PUSH_RECEIVERS") == "1" {
+		if err := settings.EnableReceivers(origin); err != nil {
+			return nil, err
+		}
+	}
+	return settings, nil
 }
 
 func yakPushFromEnvironment(getenv func(string) string) (*yakpush.Client, bool, error) {
