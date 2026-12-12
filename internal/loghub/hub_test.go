@@ -77,6 +77,38 @@ func TestSanitizeEntryProtectsLegacyNestedFields(t *testing.T) {
 	}
 }
 
+func TestCardOperationHidesICCIDInOutputHistoryAndLegacyExports(t *testing.T) {
+	// Some EC20s expose a hexadecimal nibble inside a physical SIM ID.
+	// The operation field is a path, so it has no iccid= label to mask.
+	base := "89" + strings.Repeat("0", 13) + "1234"
+	for name, id := range map[string]string{
+		"internal uppercase": base[:6] + "F" + base[6:],
+		"internal lowercase": base[:18] + "f" + base[18:],
+		"trailing filler":    base + "F",
+		"double filler":      base[:18] + "fF",
+		"decimal":            base,
+		"long decimal":       strings.Repeat("1", 32),
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := "cards/" + id + "/apns/main"
+			want := "cards/" + maskToken(id) + "/apns/main"
+			var output bytes.Buffer
+			hub := New(slog.NewJSONHandler(&output, nil), 100)
+			slog.New(hub).Info("user operation completed", "operation", path)
+			if !strings.Contains(output.String(), want) {
+				t.Error("downstream log did not redact the complete card path")
+			}
+			if hub.History(1, slog.LevelInfo, "")[0].Fields["operation"] != want {
+				t.Error("log history did not redact the complete card path")
+			}
+			legacy := SanitizeEntry(Entry{Fields: map[string]any{"operation": path}})
+			if legacy.Fields["operation"] != want {
+				t.Error("legacy entry did not redact the complete card path")
+			}
+		})
+	}
+}
+
 func TestHubSubscription(t *testing.T) {
 	hub := New(slog.NewTextHandler(io.Discard, nil), 100)
 	entries, cancel := hub.Subscribe(1)

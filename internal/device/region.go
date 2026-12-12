@@ -1,18 +1,17 @@
 package device
 
 import (
+	"crypto/sha256"
 	"fmt"
+	"os"
 	"strings"
 	"unicode"
 
 	"vocat/internal/i18n"
 )
 
-// BlockedMCCs lists the mobile country codes whose SIM cards must not be
-// served by this product. The product does not provide service to mainland
-// China cards; the set mirrors the CN entry of the MCC table used for upstream
-// proxy routing (460/461). It is keyed by MCC with a display name for logs and
-// user-facing messaging.
+// BlockedMCCs is the default service policy. A deployment can separately
+// select an individual SIM for cellular voice and incoming SMS only.
 var BlockedMCCs = map[string]string{
 	"460": "中国",
 	"461": "中国",
@@ -74,12 +73,35 @@ func RegionBlockReason(imsi string) string {
 	return i18n.Tf("SIM 卡归属地为%s（MCC %s），本服务不向该地区卡片提供数据/短信/VoWiFi", i18n.T(country), mcc)
 }
 
+// CellularRadioPolicy applies only to registration for cellular calls and
+// receiving messages. Outbound SMS, data and VoWiFi use RegionBlockReason
+// directly. A USB path, display name or IMEI alone never grants a SIM access.
+func CellularRadioPolicy(s *Snapshot) (blockedReason string, voiceOnly bool) {
+	if s == nil {
+		return "", false
+	}
+	imsi := strings.TrimSpace(s.IMSI)
+	reason := RegionBlockReason(imsi)
+	if reason == "" || !s.SIMReady {
+		return reason, false
+	}
+	iccid := strings.ToUpper(strings.TrimSpace(s.ICCID))
+	if len(iccid) < 18 || len(iccid) > 22 || len(imsi) != 15 ||
+		strings.Trim(imsi, "0123456789") != "" || strings.Trim(iccid, "0123456789F") != "" {
+		return reason, false
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte("vocat:voice:v1:"+iccid+":"+imsi)))
+	for _, item := range strings.Split(os.Getenv("VOCAT_VOICE_SIM_SHA256"), ",") {
+		if strings.EqualFold(strings.TrimSpace(item), digest) {
+			return "", true
+		}
+	}
+	return reason, false
+}
+
 // regionBlockError reports whether the currently inserted SIM must not be
 // served. It reads only the cached snapshot IMSI and never issues an extra AT
-// command, so it adds no modem round-trip and leaves guarded command
-// transcripts untouched. A missing snapshot or IMSI yields nil (fail-open);
-// the periodic region enforcement forces airplane mode as the authoritative
-// backstop.
+// command. A missing snapshot or IMSI yields nil (fail-open).
 func (manager *Manager) regionBlockError(state *managedDevice) error {
 	manager.mu.RLock()
 	var snapshot *Snapshot

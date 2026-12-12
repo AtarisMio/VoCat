@@ -1267,6 +1267,35 @@ func TestMigration24DuplicateMBNProfileColumnIsIgnored(t *testing.T) {
 	}
 }
 
+func TestDeleteCardPolicyIfSource(t *testing.T) {
+	ctx := context.Background()
+	database := openTestStore(t, ":memory:")
+	for _, policy := range []CardPolicy{
+		{ICCID: "a", Source: "auto"},
+		{ICCID: "b", Source: "auto"},
+		{ICCID: "b", Source: "user", APN: "custom"},
+		{ICCID: "c", Source: "auto"},
+	} {
+		if err := database.UpsertCardPolicy(ctx, policy); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if removed, err := database.DeleteCardPolicyIfSource(ctx, "b", "auto"); err != nil || removed {
+		t.Fatalf("deleting replaced policy = %v, %v, want false, nil", removed, err)
+	}
+	if removed, err := database.DeleteCardPolicyIfSource(ctx, " a ", "auto"); err != nil || !removed {
+		t.Fatalf("deleting matching policy = %v, %v, want true, nil", removed, err)
+	}
+	if removed, err := database.DeleteCardPolicyIfSource(ctx, "a", "auto"); err != nil || removed {
+		t.Fatalf("deleting missing policy = %v, %v, want false, nil", removed, err)
+	}
+	policies, err := database.ListCardPolicies(ctx)
+	if err != nil || len(policies) != 2 || policies[0].ICCID != "b" || policies[0].Source != "user" ||
+		policies[0].APN != "custom" || policies[1].ICCID != "c" || policies[1].Source != "auto" {
+		t.Fatalf("remaining policies = %+v, %v", policies, err)
+	}
+}
+
 func openTestStore(t *testing.T, path string) *Store {
 	t.Helper()
 	database, err := Open(context.Background(), path)

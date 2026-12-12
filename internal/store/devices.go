@@ -50,6 +50,38 @@ func (s *Store) UpsertDevice(ctx context.Context, value Device) error {
 	return upsertDevice(ctx, s.db, value)
 }
 
+// EC20Paths are assigned together by Linux during USB enumeration.
+type EC20Paths struct {
+	Interface, ControlDevice, ATPort, USBPath string
+}
+
+func (d Device) EC20Paths() EC20Paths {
+	return EC20Paths{Interface: d.Interface, ControlDevice: d.ControlDevice, ATPort: d.ATPort, USBPath: d.USBPath}
+}
+
+// RefreshEC20Paths only updates an unambiguous, unchanged hardware binding.
+// A concurrent name, SIM policy, or credential edit must survive a USB move.
+func (s *Store) RefreshEC20Paths(ctx context.Context, saved Device, paths EC20Paths) (bool, error) {
+	if paths == saved.EC20Paths() || saved.DeviceType != DeviceTypePCIeEC20EC25 || saved.DeviceBackend != "qmi" ||
+		len(saved.ModemIMEI) != 15 || strings.Trim(saved.ModemIMEI, "0123456789") != "" ||
+		paths.Interface == "" || paths.ControlDevice == "" || paths.ATPort == "" || paths.USBPath == "" {
+		return false, nil
+	}
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE devices SET interface = ?, control_device = ?, at_port = ?, usb_path = ?
+		WHERE id = ? AND device_type = ? AND device_backend = ? AND modem_imei = ?
+		  AND interface = ? AND control_device = ? AND at_port = ? AND usb_path = ?
+		  AND NOT EXISTS (SELECT 1 FROM devices WHERE modem_imei = ? AND id <> ?)
+	`, paths.Interface, paths.ControlDevice, paths.ATPort, paths.USBPath,
+		saved.ID, saved.DeviceType, saved.DeviceBackend, saved.ModemIMEI,
+		saved.Interface, saved.ControlDevice, saved.ATPort, saved.USBPath, saved.ModemIMEI, saved.ID)
+	if err != nil {
+		return false, fmt.Errorf("refresh EC20 paths for device %q: %w", saved.ID, err)
+	}
+	affected, err := result.RowsAffected()
+	return affected > 0, err
+}
+
 // RefreshPCSCUSBPath updates the topology of a matched reader. If the saved
 // reader binding changed since discovery, the caller must resolve it again.
 func (s *Store) RefreshPCSCUSBPath(ctx context.Context, saved Device, path string) (bool, error) {

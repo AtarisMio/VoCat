@@ -756,6 +756,11 @@ func parseICCIDIdentifier(
 ) string {
 	normalize := func(value string) string {
 		value = strings.Trim(value, `" `)
+		if len(value) >= minimum && len(value) <= maximum {
+			if key := modem.EmbeddedFICCID(value); key != "" {
+				return key
+			}
+		}
 		value = strings.TrimRight(value, "Ff")
 		if len(value) >= minimum && len(value) <= maximum &&
 			strings.IndexFunc(value, func(character rune) bool { return !unicode.IsDigit(character) }) < 0 {

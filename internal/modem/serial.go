@@ -53,7 +53,13 @@ func (opener SerialOpener) Open(ctx context.Context, port Port) (Client, error) 
 	if baudRate <= 0 {
 		baudRate = 115200
 	}
-	rawPort, err := openSerialTransport(path, baudRate)
+	var rawPort Transport
+	var err error
+	if port.EC20USB != "" {
+		rawPort, err = openEC20(port, baudRate)
+	} else {
+		rawPort, err = openSerialTransport(path, baudRate)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("open AT port %s: %w", path, err)
 	}

@@ -190,20 +190,52 @@ func MatchPhysicalDevice(config store.Device, entries []device.Device) (device.D
 	var best device.Device
 	bestScore := 0
 	ambiguous := false
-	readerConfig := config.DeviceBackend == pcsc.HardwareKind ||
-		store.NormalizeDeviceType(config.DeviceType) == store.DeviceTypeUSBSIMReader
-	for _, entry := range entries {
+	deviceType := store.NormalizeDeviceType(config.DeviceType)
+	readerConfig := config.DeviceBackend == pcsc.HardwareKind || deviceType == store.DeviceTypeUSBSIMReader
+	imei := strings.TrimSpace(config.ModemIMEI)
+	boundEC20 := !readerConfig && deviceType == store.DeviceTypePCIeEC20EC25 && imei != ""
+	var exact *device.Device
+	for i, entry := range entries {
 		if !entry.Discovered {
 			continue
 		}
-		score := physicalMatchScore(config.ID, config, entry)
+		matchID := config.ID
+		if boundEC20 {
+			if entry.ID == "" || entry.Candidate.HardwareKind == pcsc.HardwareKind {
+				continue
+			}
+			var liveIMEI string
+			if entry.Snapshot != nil {
+				liveIMEI = strings.TrimSpace(entry.Snapshot.IMEI)
+			}
+			if liveIMEI != "" {
+				if liveIMEI != imei {
+					continue
+				}
+				if exact != nil {
+					return device.Device{}, fmt.Errorf("%w: duplicate modem IMEI", device.ErrNotFound)
+				}
+				exact = &entries[i]
+				continue
+			}
+			// QMI startup can precede the first IMEI read. Only score physical
+			// paths then, since discovery IDs can be recycled after a USB move.
+			matchID = ""
+		}
+		score := physicalMatchScore(matchID, config, entry)
 		if score > bestScore {
 			best = entry
 			bestScore = score
 			ambiguous = false
-		} else if readerConfig && score > 0 && score == bestScore {
+		} else if (readerConfig || boundEC20) && score > 0 && score == bestScore {
 			ambiguous = true
 		}
+	}
+	if exact != nil {
+		return *exact, nil
+	}
+	if ambiguous && boundEC20 {
+		return device.Device{}, fmt.Errorf("%w: physical modem match is ambiguous", device.ErrNotFound)
 	}
 	if ambiguous {
 		return device.Device{}, fmt.Errorf("%w: physical reader match is ambiguous", device.ErrNotFound)

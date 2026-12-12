@@ -1216,6 +1216,9 @@ func TestUnchallengedRegisterRetryRetainsEmptyAuthorization(t *testing.T) {
 		transactions: make(map[sipTransactionKey]chan *sipResponse),
 	}
 
+	hasEmptyDigest := func(header string) bool {
+		return strings.Contains(header, "algorithm=AKAv1-MD5") && strings.Contains(header, "integrity-protected=no")
+	}
 	serverDone := make(chan error, 1)
 	go func() {
 		reader := bufio.NewReader(server)
@@ -1224,9 +1227,8 @@ func TestUnchallengedRegisterRetryRetainsEmptyAuthorization(t *testing.T) {
 			serverDone <- err
 			return
 		}
-		auth1 := packet1.Request.value("Authorization")
-		if !strings.Contains(auth1, "algorithm=AKAv1-MD5") || !strings.Contains(auth1, "integrity-protected=no") {
-			serverDone <- fmt.Errorf("initial Authorization = %q", auth1)
+		if !hasEmptyDigest(packet1.Request.value("Authorization")) {
+			serverDone <- fmt.Errorf("initial REGISTER omitted the expected empty digest")
 			return
 		}
 		resp423 := strings.Join([]string{
@@ -1250,9 +1252,8 @@ func TestUnchallengedRegisterRetryRetainsEmptyAuthorization(t *testing.T) {
 			serverDone <- err
 			return
 		}
-		auth2 := packet2.Request.value("Authorization")
-		if !strings.Contains(auth2, "algorithm=AKAv1-MD5") || !strings.Contains(auth2, "integrity-protected=no") {
-			serverDone <- fmt.Errorf("retried Authorization omitted empty digest: %q", auth2)
+		if !hasEmptyDigest(packet2.Request.value("Authorization")) {
+			serverDone <- fmt.Errorf("retried REGISTER omitted the expected empty digest")
 			return
 		}
 		resp200 := strings.Join([]string{

@@ -487,6 +487,18 @@ func (s *Store) DeleteCardPolicy(ctx context.Context, iccid string) error {
 	return requireAffected(result)
 }
 
+// DeleteCardPolicyIfSource checks the source in the DELETE so an intervening
+// user edit cannot be mistaken for an old automatic policy.
+func (s *Store) DeleteCardPolicyIfSource(ctx context.Context, iccid, source string) (bool, error) {
+	result, err := s.db.ExecContext(ctx,
+		`DELETE FROM card_policies WHERE iccid = ? AND source = ?`, strings.TrimSpace(iccid), source)
+	if err != nil {
+		return false, fmt.Errorf("delete card policy by source: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	return affected > 0, err
+}
+
 const cardPolicySelect = `
 	SELECT iccid, network_enabled, vowifi_enabled, airplane_enabled,
 		apn, ip_version, custom_phone_number, mbn_profile, cellular_ims_enabled, cellular_ims_managed,

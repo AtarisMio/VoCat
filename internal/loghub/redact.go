@@ -13,6 +13,7 @@ import (
 
 var (
 	sipIdentityPattern        = regexp.MustCompile(`(?i)\b(sips?|tel):([^@;>,\s]+)(@[^;>,\s]+)?`)
+	cardIdentityPattern       = regexp.MustCompile(`\b[0-9]{18,32}\b|89[0-9Ff]{16,}`)
 	internationalPhonePattern = regexp.MustCompile(`(?:\+|00)[0-9][0-9 ()-]{5,}[0-9]`)
 	longDigitsPattern         = regexp.MustCompile(`\b[0-9]{7,22}\b`)
 	labeledIdentityPattern    = regexp.MustCompile(`(?i)\b(iccid|imsi|msisdn|imei|eid)\s*([=:])\s*([a-z0-9+_-]{7,})`)
@@ -54,6 +55,9 @@ func RedactString(value string) string {
 		domain := parts[3]
 		return parts[1] + ":" + maskToken(parts[2]) + domain
 	})
+	// Card identifiers can contain an internal F or trailing BCD padding.
+	// Mask the whole value before a "00" inside it is treated as a phone prefix.
+	value = cardIdentityPattern.ReplaceAllStringFunc(value, maskToken)
 	value = internationalPhonePattern.ReplaceAllStringFunc(value, maskToken)
 	return longDigitsPattern.ReplaceAllStringFunc(value, maskToken)
 }

@@ -1609,6 +1609,11 @@ func iccidIdentifier(
 ) string {
 	normalize := func(value string) string {
 		value = strings.Trim(value, `" `)
+		if len(value) >= minimum && len(value) <= maximum {
+			if key := modem.EmbeddedFICCID(value); key != "" {
+				return key
+			}
+		}
 		value = strings.TrimRight(value, "Ff")
 		if validDigits(value, minimum, maximum) {
 			return value

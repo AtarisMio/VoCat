@@ -331,9 +331,7 @@ func (manager *Manager) Discover(ctx context.Context) ([]Device, error) {
 		}
 		reconnected := !state.discovered
 		usbIdentityChanged := !sameUSBIdentity(state.candidate, candidate)
-		endpointChanged := usbIdentityChanged || state.candidate.USBGeneration != candidate.USBGeneration ||
-			state.candidate.ATPort.OpenPath() != candidate.ATPort.OpenPath() ||
-			state.candidate.QMIControl != candidate.QMIControl
+		endpointChanged := !sameEndpoint(state.candidate, candidate)
 		if reconnected {
 			events = append(events, discoveryEvent{connected: true, candidate: candidate})
 		} else if endpointChanged {
@@ -347,6 +345,12 @@ func (manager *Manager) Discover(ctx context.Context) ([]Device, error) {
 		}
 		if reconnected || endpointChanged {
 			state.resetClientOnLock = true
+			if state.candidate.HardwareDriver() != "" || candidate.HardwareDriver() != "" {
+				// The old IMEI cannot identify the new occupant of this USB slot.
+				state.snapshot = nil
+				state.lastUpdated = time.Time{}
+				state.lastError = ""
+			}
 		}
 		if reconnected || usbIdentityChanged {
 			state.resetATProfileOnLock = true
@@ -535,6 +539,13 @@ func (manager *Manager) resetChangedClients() {
 	}
 }
 
+func sameEndpoint(left, right modem.Candidate) bool {
+	return sameUSBIdentity(left, right) && left.USBGeneration == right.USBGeneration &&
+		left.ATPort.OpenPath() == right.ATPort.OpenPath() &&
+		left.QMIControl == right.QMIControl && left.NetworkInterface == right.NetworkInterface &&
+		left.HardwareDriver() == right.HardwareDriver()
+}
+
 func sameUSBIdentity(left, right modem.Candidate) bool {
 	return strings.EqualFold(strings.TrimSpace(left.VendorID), strings.TrimSpace(right.VendorID)) &&
 		strings.EqualFold(strings.TrimSpace(left.ProductID), strings.TrimSpace(right.ProductID))
@@ -695,10 +706,14 @@ func (manager *Manager) setResult(
 	snapshot *Snapshot,
 	err error,
 ) {
+	manager.commitResult(id, state, snapshot, err, nil)
+}
+
+func (manager *Manager) commitResult(id string, state *managedDevice, snapshot *Snapshot, err error, observed *modem.Candidate) bool {
 	manager.mu.Lock()
-	if manager.devices[id] != state {
+	if manager.devices[id] != state || (observed != nil && (!state.discovered || !sameEndpoint(*observed, state.candidate))) {
 		manager.mu.Unlock()
-		return
+		return false
 	}
 	previousError := state.lastError
 	var previousSnapshot *Snapshot
@@ -752,6 +767,7 @@ func (manager *Manager) setResult(
 			"packet_service_attached", snapshot.PSAttached,
 		)
 	}
+	return true
 }
 
 func (manager *Manager) candidateFor(state *managedDevice) modem.Candidate {
@@ -822,10 +838,12 @@ func (manager *Manager) Refresh(ctx context.Context, id string) (Snapshot, error
 		ctx, id, candidate, backend, previousICCID, previousSnapshot, client,
 		operatorProfileForState(state, candidate),
 	)
+	if !manager.commitResult(id, state, &snapshot, err, &candidate) {
+		return Snapshot{}, ErrNotFound
+	}
 	if err == nil && strings.TrimSpace(snapshot.ICCID) != "" {
 		state.lastICCID = strings.TrimSpace(snapshot.ICCID)
 	}
-	manager.setResult(id, state, &snapshot, err)
 	return snapshot, err
 }
 
@@ -995,7 +1013,13 @@ func (manager *Manager) executeATLocked(ctx context.Context, id string, state *m
 	}
 	if !strings.EqualFold(strings.TrimSpace(command), "AT+CLCC") ||
 		final != "+CME ERROR: 4" && final != "+CME ERROR: 6003" {
-		manager.setResult(id, state, nil, err)
+		// A CommandError can contain the entire dial string. Retain only
+		// the outcome for device health and hardware logs.
+		recordedErr := err
+		if err != nil && strings.HasPrefix(strings.ToUpper(strings.TrimSpace(command)), "ATD") {
+			recordedErr = errors.New("modem dial command failed")
+		}
+		manager.setResult(id, state, nil, recordedErr)
 	}
 	return response, err
 }

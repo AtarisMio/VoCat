@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"vocat/internal/ec20"
 )
 
 const (
@@ -31,8 +33,9 @@ var ml307USBIDs = [...]struct {
 }
 
 type SysFSDiscoverer struct {
-	SysRoot string
-	DevRoot string
+	nativeEC20 bool
+	SysRoot    string
+	DevRoot    string
 }
 
 func NewSysFSDiscoverer(sysRoot, devRoot string) *SysFSDiscoverer {
@@ -73,6 +76,20 @@ func (d *SysFSDiscoverer) Discover(ctx context.Context) ([]Candidate, error) {
 	qmiBound := d.qmiWWANBoundDevices()
 
 	aliases := readSerialAliases(filepath.Join(d.DevRoot, "serial", "by-id"))
+	native := make(map[string]Candidate)
+	if d.nativeEC20 {
+		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if strings.Contains(entry.Name(), ":") {
+				continue
+			}
+			if hw, ok := ec20.Inspect(filepath.Join(usbRoot, entry.Name())); ok {
+				native[entry.Name()] = d.ec20Candidate(hw)
+			}
+		}
+	}
 	devices := make(map[string]*discoveredUSBDevice)
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
@@ -92,6 +109,9 @@ func (d *SysFSDiscoverer) Discover(ctx context.Context) ([]Candidate, error) {
 		}
 
 		deviceName := strings.SplitN(entry.Name(), ":", 2)[0]
+		if _, claimed := native[deviceName]; claimed {
+			continue
+		}
 		devicePath := filepath.Join(usbRoot, deviceName)
 		resolvedDevice, err := filepath.EvalSymlinks(devicePath)
 		if err != nil {
@@ -160,7 +180,10 @@ func (d *SysFSDiscoverer) Discover(ctx context.Context) ([]Candidate, error) {
 		}
 	}
 
-	result := make([]Candidate, 0, len(devices))
+	result := make([]Candidate, 0, len(devices)+len(native))
+	for _, candidate := range native {
+		result = append(result, candidate)
+	}
 	for _, state := range devices {
 		state.candidate.Ports = make([]Port, 0, len(state.ports))
 		for _, port := range state.ports {

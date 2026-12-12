@@ -225,6 +225,58 @@ func TestATMapperPrefersLiveIMEIOverAllStalePaths(t *testing.T) {
 	}
 }
 
+func TestMatchPhysicalDeviceEC20IMEIBinding(t *testing.T) {
+	config := store.Device{
+		ID: "old", DeviceType: store.DeviceTypePCIeEC20EC25, DeviceBackend: "qmi",
+		ATPort: "/dev/ttyUSB2", ControlDevice: "/dev/cdc-wdm0", USBPath: "1-1",
+		ModemIMEI: "222222222222222",
+	}
+	old := device.Device{ID: config.ID, Discovered: true, Candidate: modem.Candidate{
+		ATPort: modem.Port{Path: config.ATPort}, QMIControl: config.ControlDevice, USBPath: config.USBPath,
+	}}
+	conflict := old
+	conflict.Snapshot = &device.Snapshot{IMEI: "111111111111111"}
+	moved := device.Device{ID: "moved", Discovered: true, Snapshot: &device.Snapshot{IMEI: config.ModemIMEI}}
+	duplicate := old
+	duplicate.Snapshot = &device.Snapshot{IMEI: " " + config.ModemIMEI + " "}
+	offline := duplicate
+	offline.Discovered = false
+	booting := device.Device{ID: "new", Discovered: true, Candidate: old.Candidate, Snapshot: &device.Snapshot{}}
+	reader := old
+	reader.Candidate.HardwareKind = pcsc.HardwareKind
+	for _, test := range []struct {
+		name    string
+		entries []device.Device
+		wantID  string
+	}{
+		{"known conflict despite matching ID and paths", []device.Device{conflict}, ""},
+		{"duplicate even when only one matches paths", []device.Device{duplicate, moved}, ""},
+		{"offline duplicate ignored", []device.Device{offline, moved}, moved.ID},
+		{"unique identity beats booting modem at old paths", []device.Device{old, moved}, moved.ID},
+		{"skip known conflict during QMI startup", []device.Device{conflict, booting}, booting.ID},
+		{"no snapshot during QMI startup", []device.Device{old}, old.ID},
+		{"ambiguous paths during startup", []device.Device{old, booting}, ""},
+		{"logical ID alone is insufficient", []device.Device{{ID: config.ID, Discovered: true}}, ""},
+		{"reader at old paths", []device.Device{reader}, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := MatchPhysicalDevice(config, test.entries)
+			if test.wantID == "" {
+				if !errors.Is(err, device.ErrNotFound) {
+					t.Fatalf("MatchPhysicalDevice() = %q, %v, want not found", got.ID, err)
+				}
+			} else if err != nil || got.ID != test.wantID {
+				t.Fatalf("MatchPhysicalDevice() = %q, %v, want %q", got.ID, err, test.wantID)
+			}
+		})
+	}
+	// Other modem drivers still resolve by their existing path-based score.
+	config.DeviceType = store.DeviceTypeML307
+	if got, err := MatchPhysicalDevice(config, []device.Device{conflict}); err != nil || got.ID != conflict.ID {
+		t.Fatalf("ML307 path match = %q, %v, want %q", got.ID, err, conflict.ID)
+	}
+}
+
 func TestATMapperResolvesPCSCReaderAfterUSBPortMove(t *testing.T) {
 	const name = "Alcor Link AK9563 00 00"
 	config := store.Device{

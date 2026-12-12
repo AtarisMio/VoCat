@@ -29,6 +29,8 @@ const (
 )
 
 type Port struct {
+	EC20USB         string   `json:"-"`
+	EC20Generation  string   `json:"-"`
 	Path            string   `json:"path"`
 	StablePath      string   `json:"stablePath,omitempty"`
 	Name            string   `json:"name"`
