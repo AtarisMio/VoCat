@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"log/slog"
-	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -93,7 +92,7 @@ func Start(ctx context.Context, options Options, ims IMSCalls, logger *slog.Logg
 	}
 	b.dial = func(ctx context.Context, extension, caller string) (phoneLeg, error) {
 		// queue and TestCall reserve the listener for the entire call.
-		return dialExtension(ctx, b.listener.service, extension, b.listener.current.SRTP, b.listener.base.Listen.Addr(), caller, pushHost, b.push, b.pushSettings, logger)
+		return dialExtension(ctx, b.listener.service, extension, b.listener.mediaRoute(), caller, pushHost, b.push, b.pushSettings, logger)
 	}
 	return b, nil
 }
@@ -454,7 +453,7 @@ type sipPhone struct {
 	dialog *endpoint.Dialog
 }
 
-func dialExtension(ctx context.Context, service *endpoint.Endpoint, extension string, srtp bool, local netip.Addr, caller, pushHost string, push *yakpush.Client, settings *yakpush.Settings, logger *slog.Logger) (phoneLeg, error) {
+func dialExtension(ctx context.Context, service *endpoint.Endpoint, extension string, route mediaRoute, caller, pushHost string, push *yakpush.Client, settings *yakpush.Settings, logger *slog.Logger) (phoneLeg, error) {
 	if settings != nil && !settings.AllowsCalls() {
 		push = nil
 	}
@@ -502,7 +501,7 @@ func dialExtension(ctx context.Context, service *endpoint.Endpoint, extension st
 		if push != nil {
 			go cancelOnNewBinding(attempt, cancel, service, extension, binding)
 		}
-		phone, err := dialBinding(attempt, service, binding, local, caller, srtp)
+		phone, err := dialBinding(attempt, service, binding, route, caller)
 		cancel()
 		if err == nil || errors.Is(err, endpoint.ErrDeclined) || push == nil {
 			return phone, err
@@ -541,12 +540,8 @@ func cancelOnNewBinding(ctx context.Context, cancel context.CancelFunc, service 
 	}
 }
 
-func dialBinding(ctx context.Context, service *endpoint.Endpoint, binding endpoint.Binding, local netip.Addr, caller string, srtp bool) (phoneLeg, error) {
-	openMedia := media.Open
-	if srtp {
-		openMedia = media.OpenSecure
-	}
-	rtpSession, err := openMedia(local, binding.IP)
+func dialBinding(ctx context.Context, service *endpoint.Endpoint, binding endpoint.Binding, route mediaRoute, caller string) (phoneLeg, error) {
+	rtpSession, err := route.open(binding.IP)
 	if err != nil {
 		return nil, err
 	}

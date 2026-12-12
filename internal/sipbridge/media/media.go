@@ -1,4 +1,4 @@
-// Package media carries 8 kHz, mono G.711 audio for a local SIP call.
+// Package media carries 8 kHz, mono G.711 audio for a SIP call.
 package media
 
 import (
@@ -15,6 +15,7 @@ import (
 	"github.com/pion/srtp/v3"
 
 	"vocat/internal/g711"
+	"vocat/internal/netguard"
 )
 
 const (
@@ -43,13 +44,15 @@ func (config negotiation) accepts(payload byte) bool {
 type Session struct {
 	conn      *net.UDPConn
 	peer      netip.Addr
+	public    netip.AddrPort // mapped address advertised only for public SRTP
 	sessionID uint64
 	localKey  *sdesKey
 
-	mu      sync.RWMutex
-	config  negotiation
-	encrypt *srtp.Context
-	decrypt *srtp.Context
+	mu          sync.RWMutex
+	config      negotiation
+	destination netip.AddrPort // fixed by LAN SDP or learned from authenticated public SRTP
+	encrypt     *srtp.Context
+	decrypt     *srtp.Context
 
 	writeMu   sync.Mutex
 	pending   [packetSamples]int16
@@ -59,32 +62,54 @@ type Session struct {
 	ssrc      uint32
 	started   bool
 
-	frames    chan []int16
-	closed    chan struct{}
-	closeOnce sync.Once
-	closeErr  error
+	publicReady chan struct{}
+	frames      chan []int16
+	closed      chan struct{}
+	closeOnce   sync.Once
+	closeErr    error
 }
 
 // Open binds a fresh RTP socket on the interface shared with the peer.
 func Open(local netip.Addr, peer netip.Addr) (*Session, error) {
-	return open(local, peer, nil)
+	return open(local, peer, netip.AddrPort{}, false)
 }
 
 // OpenSecure offers only SRTP and generates fresh SDES key material for this call.
 // The SDP must travel over authenticated TLS because it contains the key.
 func OpenSecure(local, peer netip.Addr) (*Session, error) {
-	var key sdesKey
-	if _, err := rand.Read(key[:]); err != nil {
-		return nil, fmt.Errorf("generate SIP SRTP key: %w", err)
-	}
-	return open(local, peer, &key)
+	return open(local, peer, netip.AddrPort{}, true)
 }
 
-func open(local netip.Addr, peer netip.Addr, key *sdesKey) (*Session, error) {
-	if err := checkLocalPeer(local, peer); err != nil {
-		return nil, err
+var sharedIPv4 = netip.MustParsePrefix("100.64.0.0/10")
+
+// OpenPublicSecure binds the UDP port forwarded to this host and publishes
+// the router's outside address in SDP. The peer must be the source IP of the
+// authenticated SIP connection. Its first authenticated audio packet selects
+// the translated return port. No media is sent to a client-supplied SDP address.
+func OpenPublicSecure(local, peer, advertised netip.Addr, port uint16) (*Session, error) {
+	if port == 0 || !netguard.IsPublicIPv4(advertised) || !local.Is4() || !(local.IsPrivate() || local.IsLoopback()) {
+		return nil, errors.New("public SIP media requires a private IPv4 listener, external IPv4 address and fixed port")
 	}
-	conn, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(local, 0)))
+	if !netguard.IsPublicIPv4(peer) && !(local.IsLoopback() && peer.Is4() && peer.IsLoopback()) {
+		return nil, errors.New("invalid public SIP media peer")
+	}
+	return open(local, peer, netip.AddrPortFrom(advertised, port), true)
+}
+
+func open(local, peer netip.Addr, public netip.AddrPort, secure bool) (*Session, error) {
+	if !public.IsValid() {
+		if err := checkLocalPeer(local, peer); err != nil {
+			return nil, err
+		}
+	}
+	var key *sdesKey
+	if secure {
+		key = new(sdesKey)
+		if _, err := rand.Read(key[:]); err != nil {
+			return nil, fmt.Errorf("generate SIP SRTP key: %w", err)
+		}
+	}
+	conn, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(local, public.Port())))
 	if err != nil {
 		return nil, fmt.Errorf("listen for SIP RTP: %w", err)
 	}
@@ -97,6 +122,7 @@ func open(local netip.Addr, peer netip.Addr, key *sdesKey) (*Session, error) {
 	session := &Session{
 		conn:      conn,
 		peer:      peer,
+		public:    public,
 		sessionID: binary.BigEndian.Uint64(seed[10:]) >> 1,
 		localKey:  key,
 		sequence:  binary.BigEndian.Uint16(seed[:2]),
@@ -104,6 +130,9 @@ func open(local netip.Addr, peer netip.Addr, key *sdesKey) (*Session, error) {
 		ssrc:      binary.BigEndian.Uint32(seed[6:10]),
 		frames:    make(chan []int16, 16),
 		closed:    make(chan struct{}),
+	}
+	if public.IsValid() {
+		session.publicReady = make(chan struct{})
 	}
 	go session.receive()
 	return session, nil
@@ -145,9 +174,9 @@ func (session *Session) Offer() []byte {
 	return session.description("1", payloadALaw, payloadMuLaw)
 }
 
-// Accept validates the answer and pins RTP to the negotiated peer endpoint.
+// Accept validates the answer and configures the negotiated media.
 func (session *Session) Accept(answer []byte) error {
-	config, err := parseSDP(answer, session.peer, session.localKey != nil, remoteAnswer)
+	config, err := session.parseSDP(answer, remoteAnswer)
 	if err != nil {
 		return err
 	}
@@ -158,7 +187,7 @@ func (session *Session) Accept(answer []byte) error {
 // A secure session only accepts SDES-SRTP. Its answer carries a fresh media
 // key and must be sent on the authenticated TLS flow.
 func (session *Session) Answer(offer []byte) ([]byte, error) {
-	config, err := parseSDP(offer, session.peer, session.localKey != nil, remoteOffer)
+	config, err := session.parseSDP(offer, remoteOffer)
 	if err != nil {
 		return nil, err
 	}
@@ -198,8 +227,15 @@ func (session *Session) configure(config negotiation) error {
 		session.encrypt, session.decrypt = out, in
 	}
 	session.config = config
+	if !session.public.IsValid() {
+		session.destination = config.remote
+	}
 	return nil
 }
+
+// PublicMediaReady closes after authenticated audio establishes the public
+// return path. LAN sessions use SDP directly and return nil.
+func (session *Session) PublicMediaReady() <-chan struct{} { return session.publicReady }
 
 // ReadPCM returns the next received mono frame as signed 8 kHz PCM.
 func (session *Session) ReadPCM(ctx context.Context) ([]int16, error) {
@@ -224,10 +260,15 @@ func (session *Session) WritePCM(samples []int16) error {
 	default:
 	}
 	session.mu.RLock()
-	config, encrypt := session.config, session.encrypt
+	config, encrypt, destination := session.config, session.encrypt, session.destination
 	session.mu.RUnlock()
 	if !config.remote.IsValid() {
 		return errors.New("SIP RTP is not negotiated")
+	}
+
+	if !destination.IsValid() {
+		// Never buffer or send early media to a guessed NAT mapping.
+		return nil
 	}
 
 	session.writeMu.Lock()
@@ -263,7 +304,7 @@ func (session *Session) WritePCM(samples []int16) error {
 				return fmt.Errorf("encrypt SIP SRTP: %w", err)
 			}
 		}
-		if _, err := session.conn.WriteToUDPAddrPort(wire, config.remote); err != nil {
+		if _, err := session.conn.WriteToUDPAddrPort(wire, destination); err != nil {
 			return fmt.Errorf("send SIP RTP: %w", err)
 		}
 		session.buffered = 0
@@ -283,9 +324,13 @@ func (session *Session) receive() {
 			return
 		}
 		session.mu.RLock()
-		config, decrypt := session.config, session.decrypt
+		config, decrypt, destination := session.config, session.decrypt, session.destination
 		session.mu.RUnlock()
-		if source != config.remote {
+		if destination.IsValid() {
+			if source != destination {
+				continue
+			}
+		} else if decrypt == nil || !session.public.IsValid() || source.Addr() != session.peer || source.Port() == 0 {
 			continue
 		}
 		wire := packet[:n]
@@ -298,6 +343,14 @@ func (session *Session) receive() {
 		payloadType, payload := parseRTP(wire)
 		if len(payload) == 0 || !config.accepts(payloadType) {
 			continue
+		}
+		// receive is the sole receiver. A well-formed, authenticated frame
+		// on the negotiated codec pins this endpoint for the entire call.
+		if !destination.IsValid() {
+			session.mu.Lock()
+			session.destination = source
+			close(session.publicReady)
+			session.mu.Unlock()
 		}
 		decode := g711.DecodeMuLaw
 		if payloadType == payloadALaw {

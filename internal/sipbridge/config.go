@@ -14,6 +14,7 @@ import (
 )
 
 type Options struct {
+	PublicInterface string
 	DeviceID        string
 	Endpoint        endpoint.Config
 	YakPush         *yakpush.Client
@@ -27,7 +28,11 @@ type Options struct {
 // FromEnvironment leaves the listener off unless a LAN address is configured.
 func FromEnvironment(getenv func(string) string) (*Options, error) {
 	listen := strings.TrimSpace(getenv("VOCAT_SIP_LISTEN"))
+	publicInterface := strings.TrimSpace(getenv("VOCAT_SIP_PUBLIC_INTERFACE"))
 	if listen == "" {
+		if publicInterface != "" {
+			return nil, fmt.Errorf("VOCAT_SIP_PUBLIC_INTERFACE requires VOCAT_SIP_LISTEN")
+		}
 		return nil, nil
 	}
 	address, err := netip.ParseAddrPort(listen)
@@ -37,6 +42,9 @@ func FromEnvironment(getenv func(string) string) (*Options, error) {
 	tlsSettings, err := sipTLSFromEnvironment(getenv)
 	if err != nil {
 		return nil, err
+	}
+	if publicInterface != "" && (!publicInterfaceName.MatchString(publicInterface) || tlsSettings == nil || tlsSettings.ServerName == "") {
+		return nil, fmt.Errorf("VOCAT_SIP_PUBLIC_INTERFACE requires an interface name, mTLS and a TLS hostname")
 	}
 	lan, err := netip.ParsePrefix(strings.TrimSpace(getenv("VOCAT_SIP_LAN")))
 	if err != nil || !privatePrefix(lan) || !lan.Contains(address.Addr()) {
@@ -72,6 +80,7 @@ func FromEnvironment(getenv func(string) string) (*Options, error) {
 		return nil, err
 	}
 	return &Options{
+		PublicInterface: publicInterface,
 		ClientCAKeyFile: strings.TrimSpace(getenv("VOCAT_SIP_TLS_CLIENT_CA_KEY_FILE")),
 		DeviceID:        device,
 		YakPush:         push,

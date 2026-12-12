@@ -177,3 +177,9 @@ func publicAddress(address netip.Addr) bool {
 	}
 	return true
 }
+
+// IsPublicIPv4 reports whether address is a native IPv4 address outside
+// private and special-use ranges. IPv4-mapped IPv6 addresses are rejected.
+func IsPublicIPv4(address netip.Addr) bool {
+	return address.Is4() && publicAddress(address)
+}

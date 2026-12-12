@@ -3,6 +3,7 @@ package sipbridge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"time"
 
@@ -89,6 +90,21 @@ func playTestTone(ctx context.Context, phone phoneLeg) error {
 	const amplitude = 2400
 	const angle = 2 * math.Pi * 440 / sampleRate
 
+	// A public session drops outbound audio until it authenticates the
+	// handset's translated source port. Start the two-second tone only then.
+	if media, ok := phone.(interface{ PublicMediaReady() <-chan struct{} }); ok {
+		if ready := media.PublicMediaReady(); ready != nil {
+			select {
+			case <-ctx.Done():
+				return context.Cause(ctx)
+			case <-phone.Done():
+				return errTestCallEnded
+			case <-time.After(5 * time.Second):
+				return fmt.Errorf("waiting for authenticated handset SRTP: %w", context.DeadlineExceeded)
+			case <-ready:
+			}
+		}
+	}
 	ticker := time.NewTicker(frameDuration)
 	defer ticker.Stop()
 	var pcm [frameSamples]int16

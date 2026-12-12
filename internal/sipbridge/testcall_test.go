@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"vocat/internal/sipbridge/endpoint"
@@ -120,4 +121,53 @@ func (p *toneTestPhone) WritePCM(samples []int16) error {
 		p.badFrame = p.badFrame || sample < -2400 || sample > 2400
 	}
 	return nil
+}
+
+type publicToneTestPhone struct {
+	toneTestPhone
+	ready chan struct{}
+}
+
+func (p *publicToneTestPhone) PublicMediaReady() <-chan struct{} { return p.ready }
+
+func TestPublicTestToneWaitsForAuthenticatedMedia(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		want     error
+		duration time.Duration
+		frames   int
+	}{
+		{"delayed media", nil, 5 * time.Second, 100},
+		{"no media", context.DeadlineExceeded, 5 * time.Second, 0},
+		{"cancel", ErrTestCallBusy, 3 * time.Second, 0},
+		{"hangup", errTestCallEnded, 3 * time.Second, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				defer cancel(nil)
+				phone := &publicToneTestPhone{toneTestPhone: toneTestPhone{done: make(chan struct{})}, ready: make(chan struct{})}
+				bridge := &Bridge{ctx: t.Context(), dial: func(context.Context, string, string) (phoneLeg, error) { return phone, nil }}
+				// Delay media longer than the entire two-second tone.
+				time.AfterFunc(3*time.Second, func() {
+					switch tc.want {
+					case nil:
+						close(phone.ready)
+					case ErrTestCallBusy:
+						cancel(ErrTestCallBusy)
+					case errTestCallEnded:
+						close(phone.done)
+					}
+				})
+				start := time.Now()
+				err := bridge.TestCall(ctx)
+				if !errors.Is(err, tc.want) || !phone.closed {
+					t.Fatalf("test call returned %v, expected %v, closed=%t", err, tc.want, phone.closed)
+				}
+				if elapsed := time.Since(start); elapsed != tc.duration || phone.frames != tc.frames {
+					t.Fatalf("duration=%v frames=%d, want %v and %d", elapsed, phone.frames, tc.duration, tc.frames)
+				}
+			})
+		})
+	}
 }

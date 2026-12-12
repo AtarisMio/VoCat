@@ -4,7 +4,6 @@ import (
 	"context"
 
 	"vocat/internal/sipbridge/endpoint"
-	"vocat/internal/sipbridge/media"
 )
 
 // The dialer returns an answered cellular call and retains the device reservation
@@ -34,15 +33,11 @@ func (b *Bridge) onInvite(ctx context.Context, call endpoint.IncomingInvite) {
 	}
 	b.busy = true
 	dial := b.dialCellular
-	local := b.listener.base.Listen.Addr()
-	open := media.Open
-	if b.listener.current.SRTP {
-		open = media.OpenSecure
-	}
+	mediaPath := b.listener.mediaRoute()
 	b.mu.Unlock()
 	defer func() { b.mu.Lock(); b.busy = false; b.mu.Unlock() }()
 
-	session, err := open(local, call.Peer)
+	session, err := mediaPath.open(call.Peer)
 	if err != nil {
 		call.Reject(500)
 		return

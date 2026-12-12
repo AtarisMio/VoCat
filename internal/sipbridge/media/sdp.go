@@ -22,7 +22,10 @@ const (
 )
 
 func (session *Session) description(cryptoTag string, payloads ...byte) []byte {
-	local := session.conn.LocalAddr().(*net.UDPAddr).AddrPort()
+	local := session.public
+	if !local.IsValid() {
+		local = session.conn.LocalAddr().(*net.UDPAddr).AddrPort()
+	}
 	profile := "RTP/AVP"
 	if session.localKey != nil {
 		profile = "RTP/SAVP"
@@ -50,7 +53,8 @@ func (session *Session) description(cryptoTag string, payloads ...byte) []byte {
 	return sdp
 }
 
-func parseSDP(body []byte, peer netip.Addr, secure bool, role descriptionRole) (negotiation, error) {
+func (s *Session) parseSDP(body []byte, role descriptionRole) (negotiation, error) {
+	secure := s.localKey != nil
 	type section struct {
 		connection string
 		direction  string
@@ -135,7 +139,10 @@ func parseSDP(body []byte, peer netip.Addr, secure bool, role descriptionRole) (
 		return negotiation{}, errors.New("SIP SDP has no IPv4 audio address")
 	}
 	address, err := netip.ParseAddr(connection[2])
-	if err != nil || address != peer {
+	// A remote handset can advertise an address behind its own NAT.
+	// This address never determines the destination of public SRTP.
+	behindNAT := s.public.IsValid() && address.Is4() && (address.IsPrivate() || sharedIPv4.Contains(address))
+	if err != nil || address != s.peer && !behindNAT {
 		return negotiation{}, errors.New("SIP audio address differs from the registered peer")
 	}
 

@@ -213,7 +213,7 @@ func (e *Endpoint) acceptInvite(tx sip.ClientTransaction, invite *sip.Request, r
 }
 
 func (e *Endpoint) dialogRequest(method sip.RequestMethod, peer netip.AddrPort, user string, invite *sip.Request, to *sip.ToHeader, sequence uint32) *sip.Request {
-	// Direct LAN mode always uses the registered transport address. A Contact or
+	// Always use the registered transport address. A Contact or
 	// Record-Route supplied by the handset cannot change where requests are sent.
 	req := sip.NewRequest(method, e.remoteURI(peer, user))
 	e.addressRequest(req, peer)

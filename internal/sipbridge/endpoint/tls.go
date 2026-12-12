@@ -283,7 +283,7 @@ func reuseOnlyTLS() sip.TransportLayerOption {
 
 type tlsFlowListener struct {
 	net.Listener
-	allowed netip.Prefix
+	sourcePolicy
 }
 
 func (l tlsFlowListener) Accept() (net.Conn, error) {
@@ -293,7 +293,7 @@ func (l tlsFlowListener) Accept() (net.Conn, error) {
 			return nil, err
 		}
 		peer, err := netip.ParseAddrPort(conn.RemoteAddr().String())
-		if err == nil && l.allowed.Contains(peer.Addr()) {
+		if err == nil && l.allows(peer) {
 			return &tlsFlow{Conn: conn.(*tls.Conn), done: make(chan struct{})}, nil
 		}
 		_ = conn.Close()

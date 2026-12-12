@@ -1,4 +1,4 @@
-// Package endpoint implements the LAN SIP signaling leg of the VoCat bridge.
+// Package endpoint implements the SIP signaling leg of the VoCat bridge.
 package endpoint
 
 import (
@@ -42,6 +42,9 @@ type Config struct {
 	// It can be configured in place of Password.
 	DigestHA1 string
 	TLS       *TLSConfig
+	// PublicMTLS admits public IPv4 peers in addition to Allowed. Requires
+	// a configured TLS server name and mandatory client authentication.
+	PublicMTLS bool
 	// Additional maps each secondary extension to its own Digest HA1.
 	Additional     map[string]string
 	DisablePrimary bool
@@ -93,13 +96,13 @@ type Endpoint struct {
 	address   netip.AddrPort
 	hostname  string
 	transport string
-	allowed   netip.Prefix
-	onInvite  func(context.Context, IncomingInvite)
-	client    *sipgo.Client
-	ctx       context.Context
-	cancel    context.CancelFunc
-	done      chan struct{}
-	logger    *slog.Logger
+	sourcePolicy
+	onInvite func(context.Context, IncomingInvite)
+	client   *sipgo.Client
+	ctx      context.Context
+	cancel   context.CancelFunc
+	done     chan struct{}
+	logger   *slog.Logger
 
 	mu        sync.Mutex
 	extension string
@@ -167,8 +170,9 @@ func Start(ctx context.Context, cfg Config, logger *slog.Logger) (*Endpoint, err
 	if !cfg.Listen.Addr().Is4() || cfg.Listen.Addr().IsUnspecified() || cfg.Listen.Addr().IsMulticast() {
 		return nil, errors.New("SIP listener requires a specific IPv4 address")
 	}
-	if !cfg.Allowed.IsValid() || !cfg.Allowed.Addr().Is4() || cfg.Allowed.Bits() == 0 {
-		return nil, errors.New("SIP listener requires an allowed IPv4 prefix")
+	policy, err := cfg.sourcePolicy()
+	if err != nil {
+		return nil, err
 	}
 	verifiers, err := cfg.accountVerifiers()
 	if err != nil {
@@ -192,7 +196,7 @@ func Start(ctx context.Context, cfg Config, logger *slog.Logger) (*Endpoint, err
 			return nil, fmt.Errorf("listen for SIP TLS: %w", err)
 		}
 		address = listener.Addr().(*net.TCPAddr).AddrPort()
-		tlsListener := tlsFlowListener{Listener: tls.NewListener(listener, config), allowed: cfg.Allowed}
+		tlsListener := tlsFlowListener{Listener: tls.NewListener(listener, config), sourcePolicy: policy}
 		socket, transport = tlsListener, "TLS"
 		serve = func(server *sipgo.Server) error { return server.ServeTLS(tlsListener) }
 		transportOptions = append(transportOptions, reuseOnlyTLS())
@@ -233,7 +237,7 @@ func Start(ctx context.Context, cfg Config, logger *slog.Logger) (*Endpoint, err
 
 	ctx, end := context.WithCancel(ctx)
 	e := &Endpoint{
-		address: address, hostname: hostname, transport: transport, allowed: cfg.Allowed,
+		address: address, hostname: hostname, transport: transport, sourcePolicy: policy,
 		extension: cfg.Extension, verifiers: verifiers, onInvite: cfg.OnInvite, bindings: make(map[string]*registration),
 		client: client, ctx: ctx, cancel: end, done: make(chan struct{}), logger: logger,
 		auth: make(map[string]nonce), dialogs: make(map[string]*Dialog),
@@ -350,7 +354,7 @@ func contactUser(contact *sip.ContactHeader, fallback string) string {
 
 func (e *Endpoint) allowedSource(req *sip.Request) (netip.AddrPort, bool) {
 	peer, err := netip.ParseAddrPort(req.Source())
-	return peer, err == nil && peer.Port() > 0 && e.allowed.Contains(peer.Addr())
+	return peer, err == nil && e.allows(peer)
 }
 
 func (e *Endpoint) response(req *sip.Request, status int, reason string) *sip.Response {

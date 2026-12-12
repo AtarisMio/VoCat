@@ -164,7 +164,7 @@ export function SIPSettingsCard({ devices, devicesFailed, onLoaded }: Props) {
                 {t("启用 SIP 服务")}
               </div>
               <dl className="flex min-w-0 flex-wrap gap-x-6 gap-y-1 text-xs">
-                {[[t("监听地址"), saved.listenIp], [t("允许的网段"), saved.lan]].map(([label, value]) => (
+                {[[t("监听地址"), saved.listenIp], [t(saved.publicMtls ? "允许的内网网段" : "允许的网段"), saved.lan]].map(([label, value]) => (
                   <div key={label} className="flex min-w-0 gap-2">
                     <dt className="shrink-0 text-gray-500 dark:text-gray-400">{label}</dt>
                     <dd className="break-all font-mono">{value}</dd>
@@ -172,35 +172,43 @@ export function SIPSettingsCard({ devices, devicesFailed, onLoaded }: Props) {
                 ))}
               </dl>
             </div>
+            {saved.publicMtls && (
+              <div role="note" aria-labelledby="sip-public-title" className="space-y-1 rounded-lg bg-sky-50 px-4 py-3 text-xs leading-5 text-sky-900 dark:bg-sky-900/30 dark:text-sky-100">
+                <p id="sip-public-title" className="text-sm font-medium">{t("允许公网 IPv4 接入")}</p>
+                <p>{t("公网模式下，TLS 1.3 双向认证（mTLS）和 SDES-SRTP 媒体加密均不可关闭。")}</p>
+                <p id="sip-public-port-hint">{t("SIP 信令使用 TCP，通话音频使用 UDP，两者共用同一端口号。修改端口后，请同步更新防火墙中的 TCP 和 UDP 规则。")}</p>
+              </div>
+            )}
             <div className="flex flex-wrap items-center gap-x-8 gap-y-3">
               <div className="flex items-center gap-3">
                 <label htmlFor="sip-port" className="shrink-0">{t("监听端口")}</label>
                 <Input id="sip-port" className="!w-24" value={draft.port} inputMode="numeric" disabled={disabled}
+                  aria-describedby={saved.publicMtls ? "sip-public-port-hint" : undefined}
                   onChange={(event) => edit({ port: event.target.value })} />
               </div>
               <div className="flex items-center gap-3">
                 <label htmlFor="sip-transport">{t("传输协议")}</label>
                 <select id="sip-transport" className="h-8 rounded-lg border border-[#dcdfe6] bg-white px-3 outline-sky-500 dark:border-white/15 dark:bg-gray-900"
-                  value={draft.transport} disabled={disabled}
+                  value={draft.transport} disabled={disabled || saved.publicMtls}
                   onChange={(event) => {
                     const useTLS = event.target.value === "tls";
                     edit({ transport: useTLS ? "tls" : "udp", mtls: useTLS && saved.mtlsAvailable, srtp: useTLS });
                   }}>
                   <option value="tls" disabled={!saved.tlsAvailable}>TLS</option>
-                  <option value="udp">UDP</option>
+                  <option value="udp" disabled={saved.publicMtls}>UDP</option>
                 </select>
               </div>
               <div className="flex items-center gap-2">
-                <Switch ariaLabel={t("媒体加密 (SDES-SRTP)")} checked={draft.srtp} disabled={disabled || !tls} onChange={(srtp) => edit({ srtp })} />
+                <Switch ariaLabel={t("媒体加密 (SDES-SRTP)")} checked={draft.srtp} disabled={disabled || saved.publicMtls || !tls} onChange={(srtp) => edit({ srtp })} />
                 {t("媒体加密 (SDES-SRTP)")}
               </div>
               <div className="flex items-center gap-2">
-                <Switch ariaLabel={t("双向认证 (mTLS)")} checked={draft.mtls} disabled={disabled || !tls || !saved.mtlsAvailable} onChange={(mtls) => edit({ mtls })} />
+                <Switch ariaLabel={t("双向认证 (mTLS)")} checked={draft.mtls} disabled={disabled || saved.publicMtls || !tls || !saved.mtlsAvailable} onChange={(mtls) => edit({ mtls })} />
                 {t("双向认证 (mTLS)")}
               </div>
             </div>
             {!saved.tlsAvailable && <p className="text-xs">{t("配置服务端证书和私钥后即可选择 TLS。")}</p>}
-            {tls && draft.mtls && <p className="text-xs">{t("mTLS 需要 TLS 1.3。请在客户端选择对应的证书。")}</p>}
+            {tls && draft.mtls && !saved.publicMtls && <p className="text-xs">{t("mTLS 需要 TLS 1.3。请在客户端选择对应的证书。")}</p>}
             {tls && !saved.mtlsAvailable && <p className="text-xs">{t("配置客户端 CA 后即可开启 mTLS。")}</p>}
             {warnings.length > 0 && <p className="text-xs text-amber-800 dark:text-amber-300">{warnings.map((item) => t(item)).join(" ")}</p>}
             <div className="flex flex-wrap items-center gap-3">

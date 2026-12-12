@@ -26,6 +26,7 @@ var (
 
 // SettingsView intentionally has no password, Digest verifier or private key paths.
 type SettingsView struct {
+	PublicMTLS           bool             `json:"public_mtls,omitempty"`
 	AccountEnabled       bool             `json:"account_enabled"`
 	OutboundEnabled      bool             `json:"outbound_enabled"`
 	AdditionalExtensions []ExtensionView  `json:"additional_extensions"`
@@ -85,6 +86,7 @@ type savedSettings struct {
 // All listener state is protected by Bridge.mu, including the admission of
 // real calls, test calls, and browser media claims.
 type listenerSettings struct {
+	publicInterface string
 	clientCAKeyFile string
 	store           *store.Store
 	key             string
@@ -121,6 +123,7 @@ func (b *Bridge) startListener(options Options) error {
 	}
 	l := &listenerSettings{
 		clientCAKeyFile: options.ClientCAKeyFile,
+		publicInterface: options.PublicInterface,
 		base:            base, store: options.SettingsStore, key: "sip.extension." + b.deviceID, revision: newRevision(),
 	}
 	if l.store != nil {
@@ -172,6 +175,10 @@ func (b *Bridge) startSaved(l *listenerSettings, settings savedSettings) error {
 
 func (l *listenerSettings) config(s savedSettings) (endpoint.Config, error) {
 	cfg := l.base
+	cfg.PublicMTLS = l.publicInterface != ""
+	if cfg.PublicMTLS && (s.Transport != "tls" || !s.MTLS || !s.SRTP || !publicInterfaceName.MatchString(l.publicInterface)) {
+		return endpoint.Config{}, ErrSIPInvalid
+	}
 	if s.Port < 1 || s.Port > 65535 || !validExtension(s.Extension) {
 		return endpoint.Config{}, ErrSIPInvalid
 	}
@@ -226,6 +233,7 @@ func (b *Bridge) viewLocked() SettingsView {
 	}
 	s := l.current
 	view := SettingsView{
+		PublicMTLS:     l.publicInterface != "",
 		AccountEnabled: !s.PrimaryDisabled, OutboundEnabled: s.OutboundEnabled,
 		AdditionalExtensions: make([]ExtensionView, 0, len(s.AdditionalExtensions)),
 		SetupAvailable:       s.Binding != nil,
@@ -405,5 +413,5 @@ func sameTransport(a, b endpoint.Config) bool {
 		}
 		a.TLS, b.TLS = nil, nil
 	}
-	return a.Listen == b.Listen && a.Allowed == b.Allowed && a.TLS == b.TLS
+	return a.Listen == b.Listen && a.Allowed == b.Allowed && a.TLS == b.TLS && a.PublicMTLS == b.PublicMTLS
 }

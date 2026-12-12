@@ -197,10 +197,38 @@ test("updates the listener without transmitting any device credentials", async (
   await expect(port).toHaveValue("5071");
 });
 
+test("locks public mTLS security while allowing a shared port change", async ({ page }) => {
+  const { saves, card, save } = await mockSIPSettings(page, { ...multi, public_mtls: true, port: 45201 }, devices);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/settings");
+  const notice = card.getByRole("note", { name: "允许公网 IPv4 接入" });
+  await expect(notice).toContainText(/TLS 1\.3.*mTLS.*SDES-SRTP.*不可关闭/);
+  await expect(notice).toContainText(/TCP.*UDP.*共用同一端口号/);
+  const transport = card.getByLabel("传输协议");
+  await expect(transport).toHaveValue("tls");
+  await expect(transport).toBeDisabled();
+  await expect(transport.locator('option[value="udp"]')).toBeDisabled();
+  for (const name of [/mTLS/, /SDES-SRTP/]) {
+    const control = card.getByRole("switch", { name });
+    await expect(control).toBeChecked();
+    await expect(control).toBeDisabled();
+  }
+  const port = card.getByLabel("监听端口");
+  await expect(port).toHaveAccessibleDescription(/修改端口.*防火墙/);
+  await port.fill("45202");
+  await save.click();
+  await expect(card.getByText("sip.example.net:45202 · TLS · SDES-SRTP")).toBeVisible();
+  expect(saves).toEqual([{
+    enabled: true, extension: "6001", port: 45202, transport: "tls", mtls: true, srtp: true, revision: "current",
+  }]);
+  await expect(notice).toBeVisible();
+});
+
 test("makes TLS, media encryption and client authentication explicit before applying changes", async ({ page }) => {
   const { saves, card, save } = await mockSIPSettings(page);
   await page.goto("/settings");
   const transport = card.getByLabel("传输协议");
+  await expect(card.getByText("允许公网 IPv4 接入")).toHaveCount(0);
   const mtls = card.getByRole("switch", { name: /mTLS/ });
   const srtp = card.getByRole("switch", { name: /SDES-SRTP/ });
   await expect(mtls).toBeChecked();

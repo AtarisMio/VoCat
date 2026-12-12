@@ -27,6 +27,7 @@ export type SIPSettings = {
   transport: "tls" | "udp";
   srtp: boolean;
   mtls: boolean;
+  publicMtls?: boolean;
   tlsAvailable: boolean;
   mtlsAvailable: boolean;
   serverName: string;

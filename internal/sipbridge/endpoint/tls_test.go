@@ -27,15 +27,25 @@ import (
 )
 
 func TestMutualTLSAuthenticatesAndReusesRegistrationConnection(t *testing.T) {
+	t.Run("lan", func(t *testing.T) { testMutualTLSRegistration(t, false) })
+	t.Run("public-mtls", func(t *testing.T) { testMutualTLSRegistration(t, true) })
+}
+
+func testMutualTLSRegistration(t *testing.T, public bool) {
 	ca := newTestCertificate(t, nil, 1, 0)
 	server := newTestCertificate(t, &ca, 2, x509.ExtKeyUsageServerAuth)
 	trusted := newTestCertificate(t, &ca, 3, x509.ExtKeyUsageClientAuth)
 	untrustedCA := newTestCertificate(t, nil, 4, 0)
 	untrusted := newTestCertificate(t, &untrustedCA, 5, x509.ExtKeyUsageClientAuth)
 	settings := testTLSFiles(t, server, ca)
+	serverName := "127.0.0.1"
+	if public {
+		serverName = "sip.example.test"
+		settings.ServerName = serverName
+	}
 	e, err := Start(t.Context(), Config{
 		Listen: netip.MustParseAddrPort("127.0.0.1:0"), Allowed: netip.MustParsePrefix("127.0.0.1/32"),
-		Extension: "1001", Password: testPassword, TLS: settings,
+		Extension: "1001", Password: testPassword, TLS: settings, PublicMTLS: public,
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -52,7 +62,7 @@ func TestMutualTLSAuthenticatesAndReusesRegistrationConnection(t *testing.T) {
 		{name: "no certificate"}, {name: "untrusted certificate", cert: &untrusted},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			cfg := &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13, ServerName: "127.0.0.1"}
+			cfg := &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13, ServerName: serverName}
 			if test.cert != nil {
 				// Present even if the server's CA list does not name the issuer.
 				cfg.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
@@ -80,7 +90,7 @@ func TestMutualTLSAuthenticatesAndReusesRegistrationConnection(t *testing.T) {
 	_ = udp.Close()
 
 	phone := testTLSPhone(t, e.address, &tls.Config{
-		RootCAs: roots, MinVersion: tls.VersionTLS13, ServerName: "127.0.0.1",
+		RootCAs: roots, MinVersion: tls.VersionTLS13, ServerName: serverName,
 		Certificates: []tls.Certificate{trusted.pair},
 	})
 	reader := bufio.NewReader(phone)
@@ -109,7 +119,20 @@ func TestMutualTLSAuthenticatesAndReusesRegistrationConnection(t *testing.T) {
 		result <- dialResult{dialog, err}
 	}()
 	invite := readTLSMessage(t, reader)
-	if !strings.HasPrefix(invite, "INVITE sips:1001@127.0.0.1:") || !strings.HasPrefix(header(invite, "Via"), "SIP/2.0/TLS ") {
+	if public {
+		hostPort := fmt.Sprintf("%s:%d", settings.ServerName, e.address.Port())
+		for _, h := range []string{"Via", "Contact"} {
+			if !strings.Contains(header(invite, h), hostPort) {
+				t.Errorf("missing public SIP address in %s: %s", h, header(invite, h))
+			}
+		}
+		for _, h := range []string{"From", "To"} {
+			if !strings.Contains(header(invite, h), "@"+settings.ServerName) {
+				t.Errorf("missing public SIP name in %s: %s", h, header(invite, h))
+			}
+		}
+	}
+	if !strings.HasPrefix(invite, "INVITE sips:1001@"+phone.LocalAddr().String()+" ") || !strings.HasPrefix(header(invite, "Via"), "SIP/2.0/TLS ") {
 		t.Fatal("expected an INVITE over the handset's existing TLS connection")
 	}
 	if !strings.Contains(header(invite, "From"), "<sip:"+TestCaller+"@") {
@@ -117,10 +140,14 @@ func TestMutualTLSAuthenticatesAndReusesRegistrationConnection(t *testing.T) {
 	}
 	response := fmt.Sprintf("SIP/2.0 200 OK\r\nVia: %s\r\nFrom: %s\r\nTo: %s;tag=remote\r\nCall-ID: %s\r\nCSeq: %s\r\nContent-Type: application/sdp\r\nContent-Length: 6\r\n\r\nanswer",
 		header(invite, "Via"), header(invite, "From"), header(invite, "To"), header(invite, "Call-ID"), header(invite, "CSeq"))
+	if public {
+		// A handset behind NAT may supply unreachable or unrelated route targets.
+		response = strings.Replace(response, "Content-Type:", "Record-Route: <sips:192.0.2.7:5061;lr>\r\nContact: <sips:1001@192.0.2.8:5061>\r\nContent-Type:", 1)
+	}
 	if _, err = io.WriteString(phone, response); err != nil {
 		t.Fatal(err)
 	}
-	if ack := readTLSMessage(t, reader); !strings.HasPrefix(ack, "ACK sips:1001@127.0.0.1:") {
+	if ack := readTLSMessage(t, reader); !strings.HasPrefix(ack, "ACK sips:1001@"+phone.LocalAddr().String()+" ") || header(ack, "Route") != "" {
 		t.Fatal("TLS INVITE answer did not receive an ACK")
 	}
 	var dialog *Dialog
@@ -321,6 +348,7 @@ func newTestCertificate(t *testing.T, issuer *testCertificate, serial int64, usa
 		cert.ExtKeyUsage = []x509.ExtKeyUsage{usage}
 		if usage == x509.ExtKeyUsageServerAuth {
 			cert.IPAddresses = []net.IP{net.IPv4(127, 0, 0, 1)}
+			cert.DNSNames = []string{"sip.example.test"}
 		}
 	}
 	der, err := x509.CreateCertificate(rand.Reader, cert, parent, &key.PublicKey, signer)
