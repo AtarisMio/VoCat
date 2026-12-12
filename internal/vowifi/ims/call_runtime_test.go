@@ -1,7 +1,10 @@
 package ims
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -12,6 +15,239 @@ import (
 
 	"vocat/internal/vowifi"
 )
+
+func testInitialCallRequest(t *testing.T, method string) *sipRequest {
+	t.Helper()
+	packet, err := parseSIPPacket([]byte(strings.Join([]string{
+		method + " sip:user@example.test SIP/2.0",
+		"Via: SIP/2.0/UDP 192.0.2.10:5060;branch=z9hG4bK-test-call",
+		"From: <tel:+447700900001>;tag=remote",
+		"To: <sip:user@example.test>",
+		"Call-ID: transaction-test@example.test",
+		"CSeq: 1 " + method,
+		"Content-Length: 0", "", "",
+	}, "\r\n")))
+	if err != nil || packet.Request == nil {
+		t.Fatalf("parse %s: %v", method, err)
+	}
+	return packet.Request
+}
+
+func TestIncomingOfferReportsSelectedCodecWhileRinging(t *testing.T) {
+	cases := []struct {
+		name       string
+		formats    string
+		attributes string
+		codec      string
+		payload    string
+		rate       int
+	}{
+		{"PCMA after AMR-WB", "104 8 0", "a=rtpmap:104 AMR-WB/16000\r\n", "PCMA", "8", 8000},
+		{"dynamic PCMU after unknown", "111 118 8", "a=rtpmap:118 PCMU/8000\r\n", "PCMU", "118", 8000},
+		{"no G711 in offer", "104 102", "a=rtpmap:104 AMR-WB/16000\r\na=rtpmap:102 AMR/8000\r\n", "AMR-WB", "104", 16000},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			invite := testInitialCallRequest(t, "INVITE")
+			invite.Body = []byte("v=0\r\nc=IN IP4 192.0.2.10\r\nm=audio 4994 RTP/AVP " + tc.formats + "\r\n" + tc.attributes)
+			id := invite.value("Call-ID")
+			session := &Session{fromTag: "local", calls: make(map[string]*imsCall)}
+			var response []byte
+			session.handleCallRequest(invite, func(data []byte) error {
+				response = bytes.Clone(data)
+				return nil
+			})
+			t.Cleanup(func() { session.finishCall(id, "ended", 0, "") })
+			if calls := session.Calls(); len(calls) != 1 || calls[0].State != "ringing" || calls[0].Codec != tc.codec || calls[0].MediaReady {
+				t.Fatalf("ringing call = %#v, want codec %s and media unavailable before answer", calls, tc.codec)
+			}
+			if _, err := session.AnswerCall(context.Background(), id); err != nil {
+				t.Fatal(err)
+			}
+			rtpmap := fmt.Sprintf("a=rtpmap:%s %s/%d\r\n", tc.payload, tc.codec, tc.rate)
+			if !bytes.Contains(response, []byte(rtpmap)) {
+				t.Fatalf("answer SDP = %q, want %q", response, rtpmap)
+			}
+		})
+	}
+}
+
+func TestIncomingInviteRetransmissionsReplayResponses(t *testing.T) {
+	invite := testInitialCallRequest(t, "INVITE")
+	id := invite.value("Call-ID")
+	incoming := make(chan ReceivedCall, 4)
+	session := &Session{
+		fromTag: "local", calls: make(map[string]*imsCall),
+		provider: &Provider{config: Config{OnIncomingCall: func(_ context.Context, event ReceivedCall) error {
+			incoming <- event
+			return nil
+		}}},
+	}
+	var responses [][]byte
+	respond := func(data []byte) error {
+		responses = append(responses, bytes.Clone(data))
+		return nil
+	}
+
+	session.handleCallRequest(invite, respond)
+	firstCall := session.Calls()[0]
+	t.Cleanup(func() { session.finishCall(id, "ended", 0, "") })
+	session.handleCallRequest(invite, respond)
+	if calls := session.Calls(); len(calls) != 1 || !calls[0].StartedAt.Equal(firstCall.StartedAt) {
+		t.Fatalf("retransmitted INVITE recreated ringing call: %#v", calls)
+	}
+	if len(responses) != 2 || !bytes.Equal(responses[0], responses[1]) {
+		t.Fatalf("retransmission did not replay ringing response: %q", responses)
+	}
+
+	if _, err := session.AnswerCall(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
+	session.handleCallRequest(invite, respond)
+	if len(responses) != 4 || !bytes.Equal(responses[2], responses[3]) {
+		t.Fatalf("retransmission did not replay the final offer: %q", responses[2:])
+	}
+	select {
+	case event := <-incoming:
+		if event.CallID != id {
+			t.Fatalf("callback call ID = %q", event.CallID)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("incoming callback was not delivered")
+	}
+	select {
+	case event := <-incoming:
+		t.Fatalf("retransmission published another incoming event: %#v", event)
+	case <-time.After(25 * time.Millisecond):
+	}
+}
+
+func TestIncomingInviteRetransmissionAfterCancelReplays487(t *testing.T) {
+	invite := testInitialCallRequest(t, "INVITE")
+	cancel := testInitialCallRequest(t, "CANCEL")
+	session := &Session{fromTag: "local", calls: make(map[string]*imsCall)}
+	var inviteResponse []byte
+	respond := func(data []byte) error {
+		inviteResponse = bytes.Clone(data)
+		return nil
+	}
+	session.handleCallRequest(invite, respond)
+	t.Cleanup(func() { session.finishCall(invite.value("Call-ID"), "ended", 0, "") })
+	session.handleCallRequest(cancel, func([]byte) error { return nil })
+	if !bytes.HasPrefix(inviteResponse, []byte("SIP/2.0 487 ")) {
+		t.Fatalf("ending INVITE after CANCEL = %q", inviteResponse)
+	}
+	final := inviteResponse
+	session.handleCallRequest(invite, respond)
+	if !bytes.Equal(inviteResponse, final) {
+		t.Fatalf("retransmission after CANCEL = %q, want %q", inviteResponse, final)
+	}
+	if calls := session.Calls(); len(calls) != 1 || calls[0].State != "ended" {
+		t.Fatalf("retransmission revived call: %#v", calls)
+	}
+}
+
+func TestIncomingCancelWinsWhenAnswerArrivesDuringItsResponse(t *testing.T) {
+	invite := testInitialCallRequest(t, "INVITE")
+	cancel := testInitialCallRequest(t, "CANCEL")
+	id := invite.value("Call-ID")
+	session := &Session{fromTag: "local", calls: make(map[string]*imsCall)}
+	inviteStatuses := make(chan int, 4)
+	session.handleCallRequest(invite, func(data []byte) error {
+		response, err := parseSIPResponse(data)
+		if err != nil {
+			return err
+		}
+		inviteStatuses <- response.StatusCode
+		return nil
+	})
+	t.Cleanup(func() { session.finishCall(id, "ended", 0, "") })
+	<-inviteStatuses
+
+	cancelResponseStarted := make(chan struct{})
+	releaseCancel := make(chan struct{})
+	cancelDone := make(chan struct{})
+	go func() {
+		defer close(cancelDone)
+		session.handleCallRequest(cancel, func([]byte) error {
+			close(cancelResponseStarted)
+			<-releaseCancel
+			return nil
+		})
+	}()
+	select {
+	case <-cancelResponseStarted:
+	case <-time.After(time.Second):
+		close(releaseCancel)
+		t.Fatal("CANCEL did not respond")
+	}
+
+	answerResult := make(chan error, 1)
+	go func() {
+		_, err := session.AnswerCall(context.Background(), id)
+		answerResult <- err
+	}()
+
+	var answerErr error
+	select {
+	case answerErr = <-answerResult:
+		close(releaseCancel)
+	case <-time.After(50 * time.Millisecond):
+		close(releaseCancel)
+		select {
+		case answerErr = <-answerResult:
+		case <-time.After(time.Second):
+			t.Fatal("answer did not return after CANCEL")
+		}
+	}
+	select {
+	case <-cancelDone:
+	case <-time.After(time.Second):
+		t.Fatal("CANCEL handler did not return")
+	}
+	if !errors.Is(answerErr, ErrCallState) {
+		t.Fatalf("answer during CANCEL error = %v, want ErrCallState", answerErr)
+	}
+	select {
+	case status := <-inviteStatuses:
+		if status != 487 || len(inviteStatuses) != 0 {
+			t.Fatalf("INVITE emitted conflicting final responses, first status %d", status)
+		}
+	default:
+		t.Fatal("CANCEL did not send a final response to INVITE")
+	}
+	if calls := session.Calls(); len(calls) != 1 || calls[0].State != "ended" || calls[0].AnsweredAt != nil {
+		t.Fatalf("cancelled call = %#v", calls)
+	}
+}
+
+func TestIncomingCancelDoesNotEndAnAnsweredCall(t *testing.T) {
+	invite := testInitialCallRequest(t, "INVITE")
+	cancel := testInitialCallRequest(t, "CANCEL")
+	id := invite.value("Call-ID")
+	session := &Session{fromTag: "local", calls: make(map[string]*imsCall)}
+	var responses [][]byte
+	session.handleCallRequest(invite, func(data []byte) error {
+		responses = append(responses, bytes.Clone(data))
+		return nil
+	})
+	t.Cleanup(func() { session.finishCall(id, "ended", 0, "") })
+	if _, err := session.AnswerCall(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
+
+	var cancelResponse []byte
+	session.handleCallRequest(cancel, func(data []byte) error {
+		cancelResponse = bytes.Clone(data)
+		return nil
+	})
+	if !bytes.HasPrefix(cancelResponse, []byte("SIP/2.0 200 ")) || len(responses) != 2 {
+		t.Fatalf("late CANCEL response = %q, INVITE responses = %q", cancelResponse, responses)
+	}
+	if calls := session.Calls(); len(calls) != 1 || calls[0].State != "active" || calls[0].EndedAt != nil {
+		t.Fatalf("late CANCEL ended active call: %#v", calls)
+	}
+}
 
 func TestIncomingCallCanRingAndAnswerWithMediaOffer(t *testing.T) {
 	client, peer := net.Pipe()

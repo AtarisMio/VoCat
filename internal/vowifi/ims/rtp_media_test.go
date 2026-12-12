@@ -53,3 +53,18 @@ func TestParseAudioSDPRejectsMissingEndpoint(t *testing.T) {
 		t.Fatal("expected unusable SDP error")
 	}
 }
+
+func TestRTPMediaHonorsRemoteAnswerCodecOrder(t *testing.T) {
+	media, err := newRTPMedia(net.IPv4(127, 0, 0, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer media.Close()
+	answer := []byte("v=0\r\nc=IN IP4 192.0.2.10\r\nm=audio 4994 RTP/AVP 104 8\r\na=rtpmap:104 AMR-WB/16000\r\n")
+	if err := media.configureRemote(answer); err != nil {
+		t.Fatal(err)
+	}
+	if got := media.Codec(); got != "AMR-WB" {
+		t.Fatalf("codec = %q, want first negotiated format AMR-WB", got)
+	}
+}

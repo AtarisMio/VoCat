@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"vocat/internal/vowifi"
@@ -26,16 +27,20 @@ const (
 )
 
 type imsCall struct {
-	public         vowifi.Call
-	callID         string
-	target         string
-	from           string
-	to             string
-	branch         string
-	cseq           uint32
-	inviteTarget   string
-	invite         *sipRequest
-	respond        func([]byte) error
+	public       vowifi.Call
+	callID       string
+	target       string
+	from         string
+	to           string
+	branch       string
+	cseq         uint32
+	inviteTarget string
+	invite       *sipRequest
+	respond      func([]byte) error
+	// inviteMu serializes responses to the inbound INVITE, including
+	// competing answer/reject/CANCEL and retransmission processing.
+	inviteMu       sync.Mutex
+	inviteResponse []byte
 	responses      chan *sipResponse
 	remoteTag      string
 	routes         []string
@@ -256,18 +261,20 @@ func (session *Session) watchOutgoingCall(call *imsCall, key sipTransactionKey) 
 func (session *Session) AnswerCall(_ context.Context, id string) (vowifi.Call, error) {
 	session.callMu.Lock()
 	call := session.calls[id]
+	session.callMu.Unlock()
 	if call == nil {
-		session.callMu.Unlock()
 		return vowifi.Call{}, ErrCallNotFound
 	}
-	if call.public.Direction != "incoming" || call.public.State != "ringing" || call.invite == nil || call.respond == nil {
-		session.callMu.Unlock()
+	call.inviteMu.Lock()
+	defer call.inviteMu.Unlock()
+	session.callMu.Lock()
+	ringing := call.public.Direction == "incoming" && call.public.State == "ringing" && call.public.EndedAt == nil
+	session.callMu.Unlock()
+	if !ringing || call.invite == nil || call.respond == nil {
 		return vowifi.Call{}, ErrCallState
 	}
-	request, respond := call.invite, call.respond
-	session.callMu.Unlock()
 	response, err := buildSIPResponseWithBody(
-		request,
+		call.invite,
 		200,
 		session.fromTag,
 		call.media.answerSDP(session.localMediaIP()),
@@ -276,43 +283,56 @@ func (session *Session) AnswerCall(_ context.Context, id string) (vowifi.Call, e
 	if err != nil {
 		return vowifi.Call{}, err
 	}
-	if err := respond(response); err != nil {
+	if err := call.respond(response); err != nil {
 		return vowifi.Call{}, err
 	}
+	call.inviteResponse = response
 	session.setCallState(id, "active")
-	session.startSessionTimer(call, request.value("Session-Expires"))
+	session.startSessionTimer(call, call.invite.value("Session-Expires"))
 	if call.media.ready() {
 		session.setCallMediaReady(id)
 	}
 	session.callMu.Lock()
 	result := call.public
 	session.callMu.Unlock()
+	if result.State != "active" {
+		return vowifi.Call{}, ErrCallState
+	}
 	return result, nil
 }
 
 func (session *Session) HangupCall(ctx context.Context, id string) error {
 	session.callMu.Lock()
 	call := session.calls[id]
+	session.callMu.Unlock()
 	if call == nil {
-		session.callMu.Unlock()
 		return ErrCallNotFound
 	}
+	call.inviteMu.Lock()
+	session.callMu.Lock()
 	state := call.public.State
 	direction := call.public.Direction
-	request, respond := call.invite, call.respond
+	ended := call.public.EndedAt != nil
 	call.terminated = true
 	session.callMu.Unlock()
-	if direction == "incoming" && state == "ringing" && request != nil && respond != nil {
-		response, err := buildSIPResponseWithBody(request, 486, session.fromTag, nil)
+	if direction == "incoming" && ended {
+		call.inviteMu.Unlock()
+		return nil
+	}
+	if direction == "incoming" && state == "ringing" && call.invite != nil && call.respond != nil {
+		defer call.inviteMu.Unlock()
+		response, err := buildSIPResponseWithBody(call.invite, 486, session.fromTag, nil)
 		if err != nil {
 			return err
 		}
-		if err := respond(response); err != nil {
+		if err := call.respond(response); err != nil {
 			return err
 		}
+		call.inviteResponse = response
 		session.finishCall(id, "ended", 0, "")
 		return nil
 	}
+	call.inviteMu.Unlock()
 	method := "BYE"
 	if direction == "outgoing" && (state == "dialing" || state == "ringing" || state == "early_media") {
 		method = "CANCEL"
@@ -334,77 +354,7 @@ func (session *Session) callWasTerminated(id string) bool {
 func (session *Session) handleCallRequest(request *sipRequest, respond func([]byte) error) bool {
 	switch request.Method {
 	case "INVITE":
-		callID := strings.TrimSpace(request.value("Call-ID"))
-		if callID == "" {
-			return true
-		}
-		session.callMu.Lock()
-		existing := session.calls[callID]
-		session.callMu.Unlock()
-		if existing != nil && existing.public.State == "active" {
-			return session.handleDialogOffer(request, respond, existing)
-		}
-		number := identityNumber(request.value("From"))
-		target := headerURI(request.value("Contact"))
-		if target == "" {
-			target = request.URI
-		}
-		media, err := newRTPMedia(session.localMediaIP())
-		if err != nil {
-			if response, buildErr := buildSIPResponseWithBody(request, 488, session.fromTag, nil); buildErr == nil {
-				_ = respond(response)
-			}
-			return true
-		}
-		if len(request.Body) > 0 {
-			if err := media.configureRemote(request.Body); err != nil {
-				_ = media.Close()
-				if response, buildErr := buildSIPResponseWithBody(request, 488, session.fromTag, nil); buildErr == nil {
-					_ = respond(response)
-				}
-				return true
-			}
-		}
-		call := &imsCall{
-			public: vowifi.Call{ID: callID, Number: number, Direction: "incoming", State: "ringing", StartedAt: time.Now().UTC()},
-			callID: callID, target: target, inviteTarget: request.URI, from: request.value("To") + ";tag=" + session.fromTag,
-			to: request.value("From"), invite: request, respond: respond, routes: request.values("Record-Route"), media: media,
-			pracked: make(map[string]bool),
-		}
-		session.callMu.Lock()
-		session.calls[callID] = call
-		session.callMu.Unlock()
-		if session.provider != nil && session.provider.config.Logger != nil {
-			session.provider.config.Logger.Info("IMS incoming call received",
-				"category", "call",
-				"device_id", session.request.DeviceID,
-				"caller", call.public.Number,
-				"call_id", call.public.ID,
-			)
-		}
-		if session.provider != nil && session.provider.config.OnIncomingCall != nil {
-			calledNumber := identityNumber(request.value("To"))
-			if calledNumber == "" {
-				calledNumber = session.identity.public
-			}
-			receivedCall := ReceivedCall{
-				DeviceID:  session.request.DeviceID,
-				IMSI:      session.request.Identity.IMSI,
-				CallID:    callID,
-				Caller:    number,
-				Called:    calledNumber,
-				Timestamp: time.Now().UTC(),
-			}
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				_ = session.provider.config.OnIncomingCall(ctx, receivedCall)
-			}()
-		}
-		response, err := buildSIPResponseWithBody(request, 180, session.fromTag, nil)
-		if err == nil {
-			_ = respond(response)
-		}
+		session.handleIncomingInvite(request, respond)
 		return true
 	case "PRACK":
 		response, err := buildSIPResponseWithBody(request, 200, session.fromTag, nil)
@@ -426,7 +376,15 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
 		session.callMu.Lock()
 		call := session.calls[callID]
 		session.callMu.Unlock()
-		if call != nil && call.media != nil && !call.media.ready() && len(request.Body) > 0 {
+		if call == nil || len(request.Body) == 0 {
+			return true
+		}
+		call.inviteMu.Lock()
+		defer call.inviteMu.Unlock()
+		session.callMu.Lock()
+		active := call.public.State == "active"
+		session.callMu.Unlock()
+		if active && call.media != nil && !call.media.ready() {
 			if err := call.media.configureRemote(request.Body); err != nil {
 				session.finishCall(callID, "failed", 0, err.Error())
 			} else {
@@ -434,7 +392,10 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
 			}
 		}
 		return true
-	case "CANCEL", "BYE":
+	case "CANCEL":
+		session.handleIncomingCancel(request, respond)
+		return true
+	case "BYE":
 		callID := strings.TrimSpace(request.value("Call-ID"))
 		session.callMu.Lock()
 		call := session.calls[callID]
@@ -442,22 +403,152 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
 		if call == nil {
 			return false
 		}
+		call.inviteMu.Lock()
+		defer call.inviteMu.Unlock()
 		response, err := buildSIPResponseWithBody(request, 200, session.fromTag, nil)
 		if err == nil {
 			_ = respond(response)
-		}
-		if request.Method == "CANCEL" {
-			if call.invite != nil && call.respond != nil {
-				if terminated, buildErr := buildSIPResponseWithBody(call.invite, 487, session.fromTag, nil); buildErr == nil {
-					_ = call.respond(terminated)
-				}
-			}
 		}
 		session.finishCall(callID, "ended", 0, "")
 		return true
 	default:
 		return false
 	}
+}
+
+func (session *Session) handleIncomingInvite(request *sipRequest, respond func([]byte) error) {
+	callID := strings.TrimSpace(request.value("Call-ID"))
+	if callID == "" {
+		return
+	}
+	ringingResponse, err := buildSIPResponseWithBody(request, 180, session.fromTag, nil)
+	if err != nil {
+		return
+	}
+	session.callMu.Lock()
+	existing := session.calls[callID]
+	if existing != nil {
+		session.callMu.Unlock()
+		session.respondToRepeatedInvite(request, respond, existing)
+		return
+	}
+	media, err := newRTPMedia(session.localMediaIP())
+	if err == nil && len(request.Body) > 0 {
+		err = media.configureRemoteOffer(request.Body)
+	}
+	if err != nil {
+		session.callMu.Unlock()
+		if media != nil {
+			_ = media.Close()
+		}
+		if rejection, buildErr := buildSIPResponseWithBody(request, 488, session.fromTag, nil); buildErr == nil {
+			_ = respond(rejection)
+		}
+		return
+	}
+	number := identityNumber(request.value("From"))
+	target := headerURI(request.value("Contact"))
+	if target == "" {
+		target = request.URI
+	}
+	started := time.Now().UTC()
+	call := &imsCall{
+		public: vowifi.Call{
+			ID: callID, Number: number, Direction: "incoming", State: "ringing",
+			StartedAt: started, Codec: media.Codec(),
+		},
+		callID: callID, target: target, inviteTarget: request.URI, from: request.value("To") + ";tag=" + session.fromTag,
+		to: request.value("From"), invite: request, respond: respond, inviteResponse: ringingResponse,
+		routes: request.values("Record-Route"), media: media, pracked: make(map[string]bool),
+	}
+	call.inviteMu.Lock()
+	session.calls[callID] = call
+	session.callMu.Unlock()
+	_ = respond(ringingResponse)
+	call.inviteMu.Unlock()
+	if session.provider != nil && session.provider.config.Logger != nil {
+		session.provider.config.Logger.Info("IMS incoming call received",
+			"category", "call", "device_id", session.request.DeviceID,
+			"caller", number, "call_id", callID,
+		)
+	}
+	if session.provider != nil && session.provider.config.OnIncomingCall != nil {
+		calledNumber := identityNumber(request.value("To"))
+		if calledNumber == "" {
+			calledNumber = session.identity.public
+		}
+		receivedCall := ReceivedCall{
+			DeviceID: session.request.DeviceID, IMSI: session.request.Identity.IMSI,
+			CallID: callID, Caller: number, Called: calledNumber, Timestamp: started,
+		}
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = session.provider.config.OnIncomingCall(ctx, receivedCall)
+		}()
+	}
+}
+
+func (session *Session) respondToRepeatedInvite(request *sipRequest, respond func([]byte) error, call *imsCall) {
+	call.inviteMu.Lock()
+	defer call.inviteMu.Unlock()
+	if matchesInitialInvite(request, call.invite) {
+		_ = respond(call.inviteResponse)
+		return
+	}
+	session.callMu.Lock()
+	active := call.public.State == "active"
+	session.callMu.Unlock()
+	if active {
+		session.handleDialogOffer(request, respond, call)
+		return
+	}
+	if rejection, err := buildSIPResponseWithBody(request, 481, session.fromTag, nil); err == nil {
+		_ = respond(rejection)
+	}
+}
+
+func (session *Session) handleIncomingCancel(request *sipRequest, respond func([]byte) error) {
+	id := strings.TrimSpace(request.value("Call-ID"))
+	session.callMu.Lock()
+	call := session.calls[id]
+	session.callMu.Unlock()
+	if call == nil || !matchesInitialInvite(request, call.invite) {
+		if response, err := buildSIPResponseWithBody(request, 481, session.fromTag, nil); err == nil {
+			_ = respond(response)
+		}
+		return
+	}
+	call.inviteMu.Lock()
+	defer call.inviteMu.Unlock()
+	response, err := buildSIPResponseWithBody(request, 200, session.fromTag, nil)
+	if err != nil {
+		return
+	}
+	_ = respond(response)
+	session.callMu.Lock()
+	ringing := call.public.State == "ringing" && call.public.EndedAt == nil
+	session.callMu.Unlock()
+	if ringing {
+		if terminated, err := buildSIPResponseWithBody(call.invite, 487, session.fromTag, nil); err == nil {
+			call.inviteResponse = terminated
+			_ = call.respond(terminated)
+		}
+		session.finishCall(id, "ended", 0, "")
+	}
+}
+
+// A CANCEL keeps the initial INVITE's Via, CSeq number, and From tag, while
+// an in-dialog re-INVITE starts a new SIP transaction.
+func matchesInitialInvite(request, invite *sipRequest) bool {
+	if invite == nil || request.value("Via") != invite.value("Via") ||
+		headerParameter(request.value("From"), "tag") != headerParameter(invite.value("From"), "tag") {
+		return false
+	}
+	sequence, method, err := cseqNumber(request.value("CSeq"))
+	initialSequence, initialMethod, initialErr := cseqNumber(invite.value("CSeq"))
+	return err == nil && initialErr == nil && sequence == initialSequence &&
+		method == request.Method && initialMethod == "INVITE"
 }
 
 func (session *Session) sendACK(call *imsCall) error {
@@ -634,6 +725,11 @@ func (session *Session) startSessionTimer(call *imsCall, header string) {
 	}
 	ctx, cancel := context.WithCancel(session.refreshContext)
 	session.callMu.Lock()
+	if call.public.EndedAt != nil {
+		session.callMu.Unlock()
+		cancel()
+		return
+	}
 	if call.sessionCancel != nil {
 		call.sessionCancel()
 	}
@@ -742,7 +838,7 @@ func (session *Session) localMediaIP() net.IP {
 }
 
 func buildSIPResponseWithBody(request *sipRequest, status int, tag string, body []byte, extraHeaders ...string) ([]byte, error) {
-	reasons := map[int]string{180: "Ringing", 200: "OK", 486: "Busy Here", 487: "Request Terminated", 488: "Not Acceptable Here"}
+	reasons := map[int]string{180: "Ringing", 200: "OK", 481: "Call/Transaction Does Not Exist", 486: "Busy Here", 487: "Request Terminated", 488: "Not Acceptable Here"}
 	reason := reasons[status]
 	if reason == "" {
 		return nil, errors.New("ims: unsupported call response status")
@@ -878,7 +974,7 @@ func (session *Session) logCallResponse(response *sipResponse, diagnostic string
 
 func (session *Session) setCallState(id, state string) {
 	session.callMu.Lock()
-	if call := session.calls[id]; call != nil {
+	if call := session.calls[id]; call != nil && (call.public.Direction != "incoming" || call.public.EndedAt == nil) {
 		call.public.State = state
 		if state == "active" && call.public.AnsweredAt == nil {
 			now := time.Now().UTC()
