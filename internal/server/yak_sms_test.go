@@ -11,16 +11,17 @@ import (
 )
 
 type yakSMSProbe struct {
-	extensions map[string]string
-	online     map[string]bool
-	alerts     int
-	delivered  [][3]string
-	failure    error
-	alertErr   error
+	registeredAt time.Time
+	extensions   map[string]string
+	online       map[string]bool
+	alerts       int
+	delivered    [][3]string
+	failure      error
+	alertErr     error
 }
 
 func (p *yakSMSProbe) SMSRoute(id, rev string) sipbridge.SMSRoute {
-	return sipbridge.SMSRoute{DeviceID: id, Extension: p.extensions[id], Registered: p.online[id], Revision: rev + "-pinned"}
+	return sipbridge.SMSRoute{DeviceID: id, Extension: p.extensions[id], Registered: p.online[id], RegisteredAt: p.registeredAt, Revision: rev + "-pinned"}
 }
 func (p *yakSMSProbe) SendDeviceSMS(_ context.Context, route sipbridge.SMSRoute, from, body string) error {
 	p.delivered = append(p.delivered, [3]string{route.Extension, from, body})

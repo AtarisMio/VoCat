@@ -103,6 +103,9 @@ func (s *Server) routeSettingsAPI(
 	case "settings/yak-push/test":
 		s.handleYakPushTest(w, r)
 		return true
+	case "settings/yak-push/replay":
+		s.handleYakReplaySettings(w, r)
+		return true
 	case "traffic/analysis":
 		s.handleTrafficAnalysis(w, r)
 		return true

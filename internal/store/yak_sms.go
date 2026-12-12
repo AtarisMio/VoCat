@@ -16,6 +16,9 @@ type YakSMSRef struct {
 	Extension string
 	Revision  string
 	Alerted   bool
+	// Unix nanoseconds of the first unconfirmed attempt. A retry is only
+	// eligible on a newer registration. Zero means new, -1 already claimed.
+	RetryAfterNS int64
 }
 
 // EnsureYakSMSQueue is opt-in. Keep the main schema version unchanged so
@@ -32,7 +35,28 @@ func (s *Store) EnsureYakSMSQueue(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("create Yak SMS queue: %w", err)
 	}
+	// The original queue can be opened by older binaries unchanged. Removing
+	// its reference also discards the per-message retry state.
+	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS yak_sms_unconfirmed (
+		sms_id INTEGER PRIMARY KEY REFERENCES yak_sms_queue(sms_id) ON DELETE CASCADE,
+		retry_after_ns INTEGER NOT NULL CHECK (retry_after_ns = -1 OR retry_after_ns > 0)
+	)`); err != nil {
+		return fmt.Errorf("create Yak SMS retry state: %w", err)
+	}
 	return nil
+}
+
+// YakSMSPendingCount never initializes or prunes the queue while reading settings.
+func (s *Store) YakSMSPendingCount(ctx context.Context) (int, error) {
+	var exists bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM sqlite_schema WHERE type='table' AND name='yak_sms_queue'
+	)`).Scan(&exists); err != nil || !exists {
+		return 0, err
+	}
+	var count int
+	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM yak_sms_queue`).Scan(&count)
+	return count, err
 }
 
 // QueueYakSMS atomically checks the source SMS. A repeated enqueue for the
@@ -57,9 +81,20 @@ func (s *Store) QueueYakSMS(ctx context.Context, ref YakSMSRef) error {
 	return requireAffected(result)
 }
 
-// PendingYakSMS prunes stale or reassigned sources before applying each
-// device's quota, then returns the surviving references in durable id order.
 func (s *Store) PendingYakSMS(ctx context.Context) ([]YakSMSRef, error) {
+	p, err := s.YakSMSReplayPolicy(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.PendingYakSMSWithPolicy(ctx, p)
+}
+
+// PendingYakSMSWithPolicy prunes stale or reassigned sources before applying
+// each device's quota, then returns the survivors in durable id order.
+func (s *Store) PendingYakSMSWithPolicy(ctx context.Context, p YakSMSReplayPolicy) ([]YakSMSRef, error) {
+	if !p.Valid() {
+		return nil, errInvalidYakSMSReplayPolicy
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -73,12 +108,14 @@ func (s *Store) PendingYakSMS(ctx context.Context) ([]YakSMSRef, error) {
 			WHERE m.direction IN ('inbound', 'received') AND q.queued_at >= ?
 		)
 		DELETE FROM yak_sms_queue WHERE sms_id NOT IN (
-			SELECT sms_id FROM eligible WHERE position <= 200
-		)`, time.Now().Add(-7*24*time.Hour).Unix()); err != nil {
+			SELECT sms_id FROM eligible WHERE position <= ?
+		)`, time.Now().Add(-time.Duration(p.RetentionDays)*24*time.Hour).Unix(), p.PerDeviceLimit); err != nil {
 		return nil, fmt.Errorf("prune Yak SMS queue: %w", err)
 	}
 	rows, err := tx.QueryContext(ctx, `
-		SELECT sms_id, device_id, extension, revision, alerted FROM yak_sms_queue ORDER BY sms_id`)
+		SELECT q.sms_id, q.device_id, q.extension, q.revision, q.alerted, COALESCE(u.retry_after_ns,0)
+		FROM yak_sms_queue q LEFT JOIN yak_sms_unconfirmed u ON u.sms_id=q.sms_id
+		ORDER BY q.sms_id`)
 	if err != nil {
 		return nil, fmt.Errorf("query Yak SMS queue: %w", err)
 	}
@@ -86,7 +123,7 @@ func (s *Store) PendingYakSMS(ctx context.Context) ([]YakSMSRef, error) {
 	var refs []YakSMSRef
 	for rows.Next() {
 		var ref YakSMSRef
-		if err := rows.Scan(&ref.ID, &ref.DeviceID, &ref.Extension, &ref.Revision, &ref.Alerted); err != nil {
+		if err := rows.Scan(&ref.ID, &ref.DeviceID, &ref.Extension, &ref.Revision, &ref.Alerted, &ref.RetryAfterNS); err != nil {
 			return nil, fmt.Errorf("scan Yak SMS reference: %w", err)
 		}
 		refs = append(refs, ref)
@@ -103,6 +140,46 @@ func (s *Store) PendingYakSMS(ctx context.Context) ([]YakSMSRef, error) {
 func (s *Store) MarkYakSMSAlerted(ctx context.Context, id int64) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE yak_sms_queue SET alerted = 1 WHERE sms_id = ?`, id)
 	return err
+}
+
+// MarkYakSMSUnconfirmed keeps the original timestamp, even after a claim.
+// An SMS concurrently deleted from the inbox must not be re-created.
+func (s *Store) MarkYakSMSUnconfirmed(ctx context.Context, id, afterNS int64) error {
+	if afterNS <= 0 {
+		return errors.New("invalid Yak SMS attempt timestamp")
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO yak_sms_unconfirmed (sms_id,retry_after_ns)
+		SELECT sms_id, ? FROM yak_sms_queue WHERE sms_id = ?
+		ON CONFLICT(sms_id) DO NOTHING`, afterNS, id)
+	return err
+}
+
+// ClaimYakSMSRetry reserves the only retry before any bytes are written. A
+// crash after this point must not make this retry available again.
+func (s *Store) ClaimYakSMSRetry(ctx context.Context, id, afterNS int64) error {
+	if afterNS <= 0 {
+		return ErrNotFound
+	}
+	return s.transitionYakSMSRetry(ctx, id, afterNS, -1)
+}
+
+// ReleaseYakSMSRetry restores eligibility only after a safe-to-retry result.
+func (s *Store) ReleaseYakSMSRetry(ctx context.Context, id, afterNS int64) error {
+	if afterNS <= 0 {
+		return ErrNotFound
+	}
+	return s.transitionYakSMSRetry(ctx, id, -1, afterNS)
+}
+
+func (s *Store) transitionYakSMSRetry(ctx context.Context, id, from, to int64) error {
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE yak_sms_unconfirmed SET retry_after_ns = ?
+		WHERE sms_id = ? AND retry_after_ns = ?`, to, id, from)
+	if err != nil {
+		return err
+	}
+	return requireAffected(result)
 }
 
 func (s *Store) RemoveYakSMS(ctx context.Context, id int64) error {

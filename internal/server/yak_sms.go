@@ -30,10 +30,12 @@ type yakSMSDispatcher struct {
 	alertFailures int
 	removeID      int64
 	paused        map[string]time.Time
+	stalled       map[string]time.Time
+	policy        store.YakSMSReplayPolicy
 }
 
 func newYakSMSDispatcher(s *Server, router yakSMSRouter) *yakSMSDispatcher {
-	return &yakSMSDispatcher{s: s, router: router, cursor: s.store.StartupSMSMessageID()}
+	return &yakSMSDispatcher{s: s, router: router, cursor: s.store.StartupSMSMessageID(), policy: store.DefaultYakSMSReplayPolicy()}
 }
 
 func (s *Server) StartYakSMSNotifications(ctx context.Context, router yakSMSRouter) {
@@ -48,11 +50,37 @@ func (s *Server) StartYakSMSNotifications(ctx context.Context, router yakSMSRout
 			if err := d.tick(ctx); err != nil && ctx.Err() == nil {
 				status.logError(s, "yak-self-hosted", err)
 			}
-			if !waitSMSInserted(ctx, smsNotificationPollInterval, inserted) {
+			if !s.waitYakSMS(ctx, d.interval(), inserted) {
 				return
 			}
 		}
 	}()
+}
+
+// Re-read the policy even when the previous poll interval was several
+// minutes. Coalesce consecutive saves and never block the HTTP handler.
+func (s *Server) wakeYakSMSReplay() {
+	select {
+	case s.yakSMSReplayWake <- struct{}{}:
+	default:
+	}
+}
+
+func (d *yakSMSDispatcher) interval() time.Duration {
+	return time.Duration(d.policy.PollSeconds) * time.Second
+}
+
+func (s *Server) waitYakSMS(ctx context.Context, delay time.Duration, inserted <-chan struct{}) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+	case <-s.yakSMSReplayWake:
+	case <-inserted:
+	}
+	return true
 }
 
 func (d *yakSMSDispatcher) tick(ctx context.Context) error {
@@ -62,6 +90,11 @@ func (d *yakSMSDispatcher) tick(ctx context.Context) error {
 			return err
 		}
 	}
+	policy, err := db.YakSMSReplayPolicy(ctx)
+	if err != nil {
+		return err
+	}
+	d.policy = policy
 	revision, enabled, ready := "environment", true, true
 	if settings := d.s.yakPushSettings; settings != nil {
 		revision, enabled, ready = settings.SMSState()
@@ -78,6 +111,7 @@ func (d *yakSMSDispatcher) tick(ctx context.Context) error {
 		d.alertFailures = 0
 		d.nextAlert = time.Time{}
 		d.paused = make(map[string]time.Time)
+		d.stalled = make(map[string]time.Time)
 	}
 	d.initialized, d.revision = true, revision
 	if !enabled {
@@ -89,6 +123,13 @@ func (d *yakSMSDispatcher) tick(ctx context.Context) error {
 		}
 		d.removeID = 0
 	}
+	// Apply limits to the backlog, not a burst of new messages for an
+	// online account. Fresh entries get an initial attempt before pruning.
+	refs, err := db.PendingYakSMSWithPolicy(ctx, policy)
+	if err != nil {
+		return err
+	}
+	backlog := len(refs)
 	messages, err := db.ListInboundSMSAfterID(ctx, d.cursor, 100)
 	if err != nil {
 		return err
@@ -100,45 +141,80 @@ func (d *yakSMSDispatcher) tick(ctx context.Context) error {
 			route := d.router.SMSRoute(msg.DeviceID, revision)
 			if route.Extension != "" {
 				ref := store.YakSMSRef{ID: msg.ID, DeviceID: msg.DeviceID, Extension: route.Extension, Revision: route.Revision}
-				if err := db.QueueYakSMS(ctx, ref); err != nil && !errors.Is(err, store.ErrNotFound) {
+				if err := db.QueueYakSMS(ctx, ref); err == nil {
+					refs = append(refs, ref)
+				} else if !errors.Is(err, store.ErrNotFound) {
 					return err
 				}
 			}
 		}
 		d.cursor = msg.ID
 	}
-	refs, err := db.PendingYakSMS(ctx)
-	if err != nil || !ready {
-		return err
+	if ready {
+		err = d.flush(ctx, refs, backlog)
 	}
-	return d.flush(ctx, refs)
+	if len(refs) > backlog && len(refs) > policy.PerDeviceLimit {
+		// Keep the configured per-device bound even during a relay outage.
+		_, pruneErr := db.PendingYakSMSWithPolicy(ctx, policy)
+		return errors.Join(err, pruneErr)
+	}
+	return err
 }
 
-func (d *yakSMSDispatcher) flush(ctx context.Context, refs []store.YakSMSRef) error {
+func (d *yakSMSDispatcher) flush(ctx context.Context, refs []store.YakSMSRef, backlog int) error {
 	db := d.s.store
 	revision := d.revision
 	// Limit a large backlog and pause only the affected extension. A
 	// sleeping handset may still have a registration until the TLS flow dies.
 	attempts := make(map[string]int)
+	routes := make(map[string]sipbridge.SMSRoute)
 	for ext, until := range d.paused {
 		if !time.Now().Before(until) {
 			delete(d.paused, ext)
 		}
 	}
+	for ext, started := range d.stalled {
+		if time.Since(started) >= 30*time.Second {
+			delete(d.stalled, ext)
+		}
+	}
 	var alertIDs []int64
-	for _, ref := range refs {
+	for i, ref := range refs {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		route := d.router.SMSRoute(ref.DeviceID, revision)
-		if route.Extension == ref.Extension && route.Revision == ref.Revision {
-			if attempts[ref.Extension] >= 8 {
+		// A concurrent save wakes the next tick. Do not send a backlog
+		// using settings that have just been paused or restricted.
+		if len(d.s.yakSMSReplayWake) > 0 {
+			break
+		}
+		route, known := routes[ref.DeviceID]
+		if !known {
+			route = d.router.SMSRoute(ref.DeviceID, revision)
+			routes[ref.DeviceID] = route
+		}
+		if route.Extension == ref.Extension && route.Revision == ref.Revision && ref.RetryAfterNS >= 0 {
+			fresh := i >= backlog
+			// Preserve order when a new SMS arrives during a large replay.
+			// Without a backlog, live arrivals don't consume the replay quota.
+			if d.policy.AutoReplay && attempts[ref.Extension] >= d.policy.BatchSize {
 				continue
 			}
-			deliveryErr := endpoint.ErrMessageOffline
 			_, paused := d.paused[ref.Extension]
-			if route.Registered && !paused {
-				attempts[ref.Extension]++
+			stalledSince, stalled := d.stalled[ref.Extension]
+			if stalled && route.RegisteredAt.After(stalledSince) {
+				delete(d.stalled, ref.Extension)
+				stalled = false
+			}
+			canDeliver := route.Registered && !paused && !stalled && (fresh || d.policy.AutoReplay)
+			if ref.RetryAfterNS > 0 {
+				canDeliver = canDeliver && d.policy.RetryUnconfirmed && route.RegisteredAt.After(time.Unix(0, ref.RetryAfterNS))
+			}
+			deliveryErr := endpoint.ErrMessageOffline
+			if canDeliver {
+				if !fresh {
+					attempts[ref.Extension]++
+				}
 				deliveryErr = d.deliver(ctx, ref, route)
 			}
 			var deferred *endpoint.MessageDeferred
@@ -155,11 +231,15 @@ func (d *yakSMSDispatcher) flush(ctx context.Context, refs []store.YakSMSRef) er
 				}
 				continue
 			case errors.Is(deliveryErr, endpoint.ErrMessageUnconfirmed):
-				// Don't replay the body. The generic alert can't create a
-				// second conversation even if only the response was lost.
-				d.paused[ref.Extension] = time.Now().Add(30 * time.Second)
 				if !ref.Alerted {
 					alertIDs = append(alertIDs, ref.ID)
+				}
+				// A new registration can recover immediately. Do not keep
+				// writing on the unresponsive connection in the meantime.
+				d.stalled[ref.Extension] = time.Now()
+				if d.policy.RetryUnconfirmed && ref.RetryAfterNS == 0 {
+					// The guard was persisted before returning the error.
+					continue
 				}
 			default:
 				return deliveryErr
@@ -210,19 +290,48 @@ func (d *yakSMSDispatcher) deliver(ctx context.Context, ref store.YakSMSRef, rou
 	if msg.DeviceID != ref.DeviceID || (msg.Direction != "inbound" && msg.Direction != "received") || !yakSMSReady(msg) {
 		return nil
 	}
-	// Keep the existing decoder's representation of binary SMS and voicemail
-	// controls. Do not trim, annotate or otherwise rewrite ordinary text.
+	// Reserve the sole opt-in retry durably before the network write. After
+	// a crash an outstanding claim is consumed, never sent a third time.
+	db := d.s.store
+	retry := ref.RetryAfterNS > 0
+	if retry {
+		if err := db.ClaimYakSMSRetry(ctx, ref.ID, ref.RetryAfterNS); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil
+			}
+			return err
+		}
+	}
+	started := time.Now().UnixNano()
 	err = d.router.SendDeviceSMS(ctx, route, firstNonEmpty(msg.Peer, "anonymous"), smsdecode.Preview(msg.Body))
-	var deferred *endpoint.MessageDeferred
-	if err == nil || errors.As(err, &deferred) || errors.Is(err, endpoint.ErrMessageOffline) || errors.Is(err, sipbridge.ErrSMSNotReady) {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, endpoint.ErrMessageOffline) || errors.Is(err, sipbridge.ErrSMSNotReady) {
+		// These two outcomes guarantee that no write was attempted.
+		if retry {
+			if releaseErr := db.ReleaseYakSMSRetry(ctx, ref.ID, ref.RetryAfterNS); releaseErr != nil {
+				return releaseErr
+			}
+		}
 		return err
 	}
-	// A failed write may have reached the handset. Never repeat it through
-	// another registration or a device-wide APNs chat message.
-	if d.s.logger != nil {
-		d.s.logger.Warn("Yak SIP message not confirmed", "category", "sms", "sms_id", ref.ID, "unconfirmed", errors.Is(err, endpoint.ErrMessageUnconfirmed))
+	var deferred *endpoint.MessageDeferred
+	if !retry && errors.As(err, &deferred) {
+		return err
 	}
-	if errors.Is(err, endpoint.ErrMessageUnconfirmed) {
+	uncertain := errors.Is(err, endpoint.ErrMessageUnconfirmed)
+	if d.s.logger != nil {
+		d.s.logger.Warn("Yak SIP message not confirmed", "category", "sms", "sms_id", ref.ID, "unconfirmed", uncertain)
+	}
+	if uncertain {
+		if !retry && d.policy.RetryUnconfirmed {
+			if markErr := db.MarkYakSMSUnconfirmed(ctx, ref.ID, started); markErr != nil {
+				// A persistence failure is not permission to repeat a write.
+				d.removeID = ref.ID
+				return markErr
+			}
+		}
 		return err
 	}
 	return nil

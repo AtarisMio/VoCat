@@ -184,3 +184,23 @@ func TestSendMessageRejectsUnsafeInputAndDoesNotRetryAfterWrite(t *testing.T) {
 	}
 	phone.bind("1002", secondPass, true)
 }
+
+func TestMessageRegistrationTimeChangesOnlyOnRebind(t *testing.T) {
+	e, phone, _ := messagePhone(t)
+	phone.bind("1002", secondPass, false)
+	first, ok := e.LookupExtension("1002")
+	if !ok || first.RegisteredAt().IsZero() {
+		t.Fatal("missing registration time")
+	}
+	phone.bind("1002", secondPass, false)
+	refresh, ok := e.LookupExtension("1002")
+	if !ok || !refresh.RegisteredAt().Equal(first.RegisteredAt()) {
+		t.Fatal("refresh mistaken for reconnection")
+	}
+	phone.bind("1002", secondPass, true)
+	phone.bind("1002", secondPass, false)
+	next, ok := e.LookupExtension("1002")
+	if !ok || !next.RegisteredAt().After(first.RegisteredAt()) {
+		t.Fatal("reconnect missing")
+	}
+}

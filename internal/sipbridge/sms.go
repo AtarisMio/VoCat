@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"time"
 
 	"vocat/internal/sipbridge/endpoint"
 	"vocat/internal/sipbridge/yakpush"
@@ -16,6 +17,7 @@ import (
 type SMSRoute struct {
 	DeviceID, Extension, Revision string
 	Registered                    bool
+	RegisteredAt                  time.Time
 	pushRevision                  string
 	service                       *endpoint.Endpoint
 	binding                       endpoint.Binding
@@ -39,6 +41,7 @@ func (b *Bridge) SMSRoute(deviceID, pushRevision string) SMSRoute {
 	if b.listener.running() && b.listener.service.Secure() {
 		route.service = b.listener.service
 		route.binding, route.Registered = route.service.LookupExtension(ext)
+		route.RegisteredAt = route.binding.RegisteredAt()
 	}
 	return route
 }

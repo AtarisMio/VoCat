@@ -7,6 +7,7 @@ import { Textarea } from "../ui/Input";
 import { Switch } from "../ui/Switch";
 import { sipAccounts, type SIPSettings } from "./sipAccounts";
 import { CardDecor, CardIcon, CardTitle } from "./Cards";
+import { YakReplaySettings } from "./YakReplaySettings";
 
 type YakPushStatus = {
   available: boolean;
@@ -198,7 +199,7 @@ export function YakPushCard({ sipSettings }: { sipSettings: SIPSettings | null }
   }
 
   return (
-    <section className="ui-card group relative overflow-hidden p-8 lg:col-span-2" aria-labelledby="yak-push-title">
+    <section className="ui-card group relative overflow-hidden p-5 sm:p-8 lg:col-span-2" aria-labelledby="yak-push-title">
       <CardDecor />
       <div className="relative z-10 space-y-4">
         <div className="flex items-center gap-3" id="yak-push-title">
@@ -252,7 +253,7 @@ export function YakPushCard({ sipSettings }: { sipSettings: SIPSettings | null }
                 <span>{t("短信提醒")}</span>
               </div>
             </div>
-            <p className="text-xs text-gray-500 dark:text-gray-400">{t("开启短信提醒后，每张卡收到的短信原文会通过 TLS 发给对应的分机。分机离线时只推送新短信提醒，打开 YakPhone 并完成注册后即可接收原文。")}</p>
+            <p className="text-xs text-gray-500 dark:text-gray-400">{t("开启短信提醒后，每张卡收到的短信原文会通过 TLS 发给对应的分机。分机离线时只推送新短信提醒。")}</p>
             {saveError ? <p role="alert" className="text-sm text-red-700 dark:text-red-300">{t(saveError)}</p> : null}
             <Button type="submit" variant="primary" loading={saving} disabled={disabled || !hasConfiguration}>{t("保存 YakPhone 推送配置")}</Button>
             <div className="space-y-2 border-t border-gray-200 pt-4 dark:border-white/10">
@@ -286,6 +287,7 @@ export function YakPushCard({ sipSettings }: { sipSettings: SIPSettings | null }
             </div>
           </form>
         )}
+        {secure && status?.available && <YakReplaySettings />}
       </div>
     </section>
   );

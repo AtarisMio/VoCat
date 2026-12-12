@@ -96,6 +96,7 @@ type Server struct {
 	sipHTTPSProxyIP     netip.Addr
 	yakPushSettings     *yakpush.Settings
 	yakPushTester       yakPushTester
+	yakSMSReplayWake    chan struct{}
 	cellularSIPMu       sync.Mutex
 	cellularSIPRings    map[string]cellularSIPRing
 	handler             http.Handler
@@ -193,6 +194,7 @@ func New(options Options) (*Server, error) {
 		sipHTTPSProxyIP:     options.SIPHTTPSProxyIP,
 		yakPushSettings:     options.YakPushSettings,
 		yakPushTester:       options.YakPushTester,
+		yakSMSReplayWake:    make(chan struct{}, 1),
 		e911Sessions:        newE911SessionManager(),
 		loginLimiter:        newLoginRateLimiter(),
 		extensions:          options.Extensions,

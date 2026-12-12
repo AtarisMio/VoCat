@@ -86,6 +86,10 @@ type Binding struct {
 	registeredAt time.Time
 }
 
+// RegisteredAt identifies the start of this binding. A routine REGISTER
+// refresh keeps the same timestamp.
+func (b Binding) RegisteredAt() time.Time { return b.registeredAt }
+
 type registration struct {
 	binding Binding
 	contact *sip.ContactHeader
