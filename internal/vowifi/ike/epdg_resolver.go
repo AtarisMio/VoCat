@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -15,6 +16,10 @@ import (
 )
 
 const googleDNSOverHTTPS = "https://dns.google/resolve"
+
+// OpenClash and other Fake-IP resolvers use the benchmarking range for
+// synthetic answers. Sending IKE to such addresses cannot reach an ePDG.
+var epdgFakeIPRange = netip.MustParsePrefix("198.18.0.0/15")
 
 type dnsOverHTTPSResponse struct {
 	Status int `json:"Status"`
@@ -71,12 +76,17 @@ func resolveEPDG(ctx context.Context, resolver *net.Resolver, host string) ([]ne
 func filterValidPublicEPDGAddresses(addresses []net.IPAddr) []net.IPAddr {
 	result := make([]net.IPAddr, 0, len(addresses))
 	for _, addr := range addresses {
-		if addr.IP == nil || addr.IP.IsLoopback() || addr.IP.IsUnspecified() {
-			continue
+		if isUsableEPDGIP(addr.IP) {
+			result = append(result, addr)
 		}
-		result = append(result, addr)
 	}
 	return result
+}
+
+func isUsableEPDGIP(ip net.IP) bool {
+	address, ok := netip.AddrFromSlice(ip)
+	address = address.Unmap()
+	return ok && address.IsGlobalUnicast() && !address.IsPrivate() && !epdgFakeIPRange.Contains(address)
 }
 
 func alternate3GPPHostname(host string) string {
@@ -148,7 +158,7 @@ func resolveEPDGWithECS(
 			continue
 		}
 		ip := net.ParseIP(strings.TrimSuffix(strings.TrimSpace(answer.Data), "."))
-		if ip == nil || ip.IsLoopback() || ip.IsUnspecified() {
+		if !isUsableEPDGIP(ip) {
 			continue
 		}
 		duplicate := false
@@ -163,7 +173,7 @@ func resolveEPDGWithECS(
 		}
 	}
 	if len(result) == 0 {
-		return nil, errors.New("DNS-over-HTTPS response contained no ePDG IP addresses")
+		return nil, errors.New("DNS-over-HTTPS response contained no usable public ePDG IP addresses")
 	}
 	return result, nil
 }
