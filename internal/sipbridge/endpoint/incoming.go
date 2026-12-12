@@ -60,7 +60,19 @@ func (e *Endpoint) receiveInvite(req *sip.Request, tx sip.ServerTransaction) {
 	if h := req.GetHeader("Content-Type"); h != nil {
 		contentType, _, _ = mime.ParseMediaType(h.Value())
 	}
-	if contentType != "application/sdp" || len(req.Body()) == 0 || len(req.Body()) > 65535 {
+	var rejection string
+	switch {
+	case len(req.Body()) == 0:
+		rejection = "sdp_missing"
+	case len(req.Body()) > 65535:
+		rejection = "sdp_oversize"
+	case contentType != "application/sdp":
+		rejection = "sdp_content_type"
+	}
+	if rejection != "" {
+		if e.logger != nil {
+			e.logger.Warn("SIP offer rejected", "status", 488, "reason", rejection)
+		}
 		e.respond(req, tx, 488, "Not Acceptable Here")
 		return
 	}

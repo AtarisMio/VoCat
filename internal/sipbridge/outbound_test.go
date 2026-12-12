@@ -1,9 +1,12 @@
 package sipbridge
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/netip"
 	"testing"
 	"time"
@@ -11,6 +14,42 @@ import (
 	"vocat/internal/sipbridge/endpoint"
 	"vocat/internal/sipbridge/media"
 )
+
+func TestHandsetRejectedMediaLogsOnlyCategory(t *testing.T) {
+	_, b, update := accountsFixture(t)
+	update.AdditionalExtensions[0].OutboundEnabled = true
+	if _, err := b.Apply(update); err != nil {
+		t.Fatal(err)
+	}
+	b.SetCellularDialer(func(context.Context, string, string, func()) (CellularCall, error) {
+		t.Fatal("rejected offer reached the cellular dialer")
+		return nil, nil
+	})
+	var log bytes.Buffer
+	for _, logger := range []*slog.Logger{nil, slog.New(slog.NewJSONHandler(&log, nil))} {
+		b.logger = logger
+		status := 0
+		b.onInvite(t.Context(), endpoint.IncomingInvite{
+			Peer: netip.MustParseAddr("127.0.0.1"), Extension: "1002", Number: "5550123",
+			SDP: []byte("v=0\r\ns=private-marker\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n" +
+				"m=audio 1234 RTP/AVP 111\r\na=rtpmap:111 private-codec/48000/2\r\n"),
+			Current: func() bool { return true },
+			Reject:  func(code int) { status = code },
+		})
+		if status != 488 || b.busy {
+			t.Fatal("invalid media did not produce 488 and release the call")
+		}
+	}
+	var record map[string]any
+	if err := json.Unmarshal(log.Bytes(), &record); err != nil {
+		t.Fatal("expected one diagnostic log record")
+	}
+	delete(record, "time")
+	if len(record) != 4 || record["level"] != "WARN" || record["msg"] != "SIP offer rejected" ||
+		record["status"] != float64(488) || record["reason"] != "audio_codec" {
+		t.Fatal("expected only a fixed rejection message, status and reason")
+	}
+}
 
 func TestApplyDeviceAccountKeepsUnrelatedCredentials(t *testing.T) {
 	_, b, u := accountsFixture(t)

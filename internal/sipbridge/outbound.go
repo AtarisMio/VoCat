@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"vocat/internal/sipbridge/endpoint"
+	"vocat/internal/sipbridge/media"
 )
 
 // The dialer returns an answered cellular call and retains the device reservation
@@ -45,6 +46,10 @@ func (b *Bridge) onInvite(ctx context.Context, call endpoint.IncomingInvite) {
 	defer session.Close()
 	answer, err := session.Answer(call.SDP)
 	if err != nil {
+		// SDP can contain SRTP keys. Only log a fixed rejection category.
+		if b.logger != nil {
+			b.logger.Warn("SIP offer rejected", "status", 488, "reason", media.OfferRejection(err))
+		}
 		call.Reject(488)
 		return
 	}

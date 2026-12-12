@@ -34,6 +34,7 @@ type negotiation struct {
 	receiveMuLaw bool
 	remoteKey    sdesKey
 	cryptoTag    string
+	avpWithSDES  bool // answer an RFC 8643 offer without changing the SRTP policy
 }
 
 func (config negotiation) accepts(payload byte) bool {
@@ -171,7 +172,7 @@ func isUnicastIPv4(addr netip.Addr) bool {
 
 // Offer returns the SDP offer for this session.
 func (session *Session) Offer() []byte {
-	return session.description("1", payloadALaw, payloadMuLaw)
+	return session.description(negotiation{cryptoTag: "1"}, payloadALaw, payloadMuLaw)
 }
 
 // Accept validates the answer and configures the negotiated media.
@@ -194,7 +195,7 @@ func (session *Session) Answer(offer []byte) ([]byte, error) {
 	if err := session.configure(config); err != nil {
 		return nil, err
 	}
-	return session.description(config.cryptoTag, config.sendPayload), nil
+	return session.description(config, config.sendPayload), nil
 }
 
 func (session *Session) configure(config negotiation) error {
