@@ -20,11 +20,13 @@ import (
 	"strings"
 	"time"
 
+	"vocat/internal/sipbridge/yakpush"
 	"vocat/internal/smsdecode"
 	"vocat/internal/store"
 )
 
 const smsNotificationPollInterval = 2 * time.Second
+const yakSMSNotificationChannel = "yak-self-hosted"
 
 const (
 	// smsNotificationMaxAttempts bounds how many times one message is retried
@@ -147,8 +149,22 @@ func (s *Server) StartSMSNotificationDispatchers(ctx context.Context) {
 	}
 	for _, channel := range smsOnlyNotificationChannels {
 		channel := channel
-		go s.runSMSNotificationChannel(ctx, channel)
+		go s.runSMSNotificationChannel(ctx, channel, sendSMSNotification)
 	}
+}
+
+// StartYakSMSNotifications forwards only newly stored, complete SMS from the
+// device associated with the configured YakPhone account.
+func (s *Server) StartYakSMSNotifications(ctx context.Context, deviceID string, notify func(context.Context, string, string) error) {
+	if deviceID == "" || notify == nil {
+		return
+	}
+	go s.runSMSNotificationChannel(ctx, yakSMSNotificationChannel, func(ctx context.Context, _ string, _ map[string]any, message smsNotification) error {
+		if message.DeviceID != deviceID || message.Voicemail {
+			return nil
+		}
+		return notify(ctx, message.Number, message.Content)
+	})
 }
 
 // smsNotificationCursor is the per-channel dispatcher state carried across
@@ -161,6 +177,7 @@ type smsNotificationCursor struct {
 	consecutiveFailures int
 	failedMessageID     int64
 	failedAttempts      int
+	yakRevision         string
 }
 
 // logError reports a channel dispatch error through the server logger. Repeats
@@ -180,11 +197,28 @@ type smsNotificationSender func(context.Context, string, map[string]any, smsNoti
 // runSMSNotificationChannel runs one notification channel until ctx is
 // cancelled, woken early by a newly stored SMS. While a provider is failing
 // only the backoff delay applies, so new SMS cannot exhaust a message's attempts.
-func (s *Server) runSMSNotificationChannel(ctx context.Context, channel string) {
+func (s *Server) runSMSNotificationChannel(ctx context.Context, channel string, send smsNotificationSender) {
 	state := &smsNotificationCursor{}
 	for ctx.Err() == nil {
 		inserted := s.store.SMSInserted() // before the tick, so none is missed
-		delay := s.deliverSMSNotificationsOnce(ctx, channel, state, sendSMSNotification)
+		deliveryCtx := ctx
+		if channel == yakSMSNotificationChannel && s.yakPushSettings != nil {
+			revision := s.yakPushSettings.SMSRevision()
+			if state.initialized && state.yakRevision != revision {
+				latest, err := s.store.LatestSMSMessageID(ctx)
+				if err != nil {
+					state.logError(s, channel, err)
+					if !waitSMSInserted(ctx, smsNotificationPollInterval, nil) {
+						return
+					}
+					continue
+				}
+				state = &smsNotificationCursor{id: latest, initialized: true}
+			}
+			state.yakRevision = revision
+			deliveryCtx = yakpush.ContextWithSMSRevision(ctx, revision)
+		}
+		delay := s.deliverSMSNotificationsOnce(deliveryCtx, channel, state, send)
 		if state.consecutiveFailures > 0 {
 			inserted = nil
 		}
@@ -272,6 +306,9 @@ func smsMessageReadyToNotify(message store.SMSMessage) bool {
 }
 
 func (s *Server) smsNotificationConfig(ctx context.Context, channel string) (map[string]any, bool, error) {
+	if channel == yakSMSNotificationChannel {
+		return nil, true, nil
+	}
 	setting, err := s.store.NotificationSetting(ctx, channel)
 	if errors.Is(err, store.ErrNotFound) || (err == nil && !setting.Enabled) {
 		return nil, false, nil

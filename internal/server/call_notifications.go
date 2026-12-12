@@ -325,14 +325,17 @@ func (s *Server) pollCellularCalls(ctx context.Context) {
 		// VoWiFi calls arrive through SIP; polling CLCC while SIM/IMS is starting
 		// only produces ERROR and incorrectly poisons the modem health state.
 		if store.NormalizeDeviceType(config.DeviceType) == store.DeviceTypeWiFi410 {
+			s.clearCellularSIPRing(config.ID)
 			continue
 		}
 		// If VoWiFi is active, incoming calls are handled directly by SIP INVITE in real time.
 		if s.callTransport(config.ID) == "vowifi" {
+			s.clearCellularSIPRing(config.ID)
 			continue
 		}
 		entry, physicalID, present := s.physicalForConfig(config)
 		if !present {
+			s.clearCellularSIPRing(config.ID)
 			continue
 		}
 		// The capability check runs under the same budget as the query it
@@ -351,6 +354,7 @@ func (s *Server) pollCellularCalls(ctx context.Context) {
 		if err != nil || !response.OK() {
 			continue
 		}
+		s.forwardCellularSIPCall(ctx, config, physicalID, response)
 		calls := parseCLCC(response)
 		for _, call := range calls {
 			if isIncomingVoiceCLCC(call) {

@@ -46,6 +46,14 @@ func (s *Server) handleCallMedia(w http.ResponseWriter, r *http.Request, config 
 			writeError(w, http.StatusNotImplemented, "call_media_unavailable", "the active IMS session does not expose RTP media")
 			return true
 		}
+		if s.claimCallMedia != nil {
+			release, ok := s.claimCallMedia(config.ID, callID)
+			if !ok {
+				writeError(w, http.StatusConflict, "call_media_in_use", "call audio is already connected")
+				return true
+			}
+			defer release()
+		}
 		media, err = controller.CallMedia(r.Context(), config.ID, callID)
 	}
 	if err != nil {

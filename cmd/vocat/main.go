@@ -14,8 +14,10 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -35,6 +37,8 @@ import (
 	"vocat/internal/pcsc"
 	"vocat/internal/remoteproc"
 	"vocat/internal/server"
+	"vocat/internal/sipbridge"
+	"vocat/internal/sipbridge/yakpush"
 	"vocat/internal/store"
 	"vocat/internal/update"
 	"vocat/internal/vowifi"
@@ -423,6 +427,10 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
 	}
+	sipOptions, err := sipbridge.FromEnvironment(os.Getenv)
+	if err != nil {
+		logger.Warn("SIP extension disabled: invalid configuration", "error", err)
+	}
 	carrierProfileDir := filepath.Join(filepath.Dir(cfg.DatabasePath), "carrier-profiles.d")
 	if err := vowifi.LoadCarrierProfileDirectory(carrierProfileDir); err != nil {
 		return fmt.Errorf("load installed carrier profiles: %w", err)
@@ -552,7 +560,7 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 	pollContext, cancelPolling := context.WithCancel(context.Background())
 	defer cancelPolling()
 
-	var onIncomingCall func(context.Context, ims.ReceivedCall) error
+	var onIncomingCall atomic.Pointer[func(context.Context, ims.ReceivedCall) error]
 
 	vowifiManager, err := configureVoWiFiRuntime(
 		deviceStartupContext,
@@ -561,8 +569,8 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 		deviceManager,
 		cardReaders,
 		func(ctx context.Context, call ims.ReceivedCall) error {
-			if onIncomingCall != nil {
-				return onIncomingCall(ctx, call)
+			if notify := onIncomingCall.Load(); notify != nil {
+				return (*notify)(ctx, call)
 			}
 			return nil
 		},
@@ -631,6 +639,32 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 		logger.Info("MCP endpoint enabled at /mcp", "requires", "bearer api token")
 	}
 
+	var sipExtension *sipbridge.Bridge
+	var yakPushSettings *yakpush.Settings
+	if sipOptions != nil {
+		yakPushSettings = sipOptions.YakSettings
+		lookupCtx, cancelLookup := context.WithTimeout(pollContext, 3*time.Second)
+		_, lookupErr := database.Device(lookupCtx, sipOptions.DeviceID)
+		cancelLookup()
+		if lookupErr != nil {
+			logger.Warn("SIP extension disabled: configured device is unavailable", "error", lookupErr)
+		} else {
+			sipExtension, err = sipbridge.Start(pollContext, *sipOptions, vowifiManager, logger)
+			if err != nil {
+				logger.Warn("SIP extension disabled: listener startup failed", "error", err)
+			}
+		}
+	}
+
+	var cellularSIPDeviceID string
+	var onCellularSIPCall func(*server.CellularSIPCall)
+	cellularSIPEnabled, _ := strconv.ParseBool(strings.TrimSpace(os.Getenv("VOCAT_SIP_CELLULAR_ENABLED")))
+	if cellularSIPEnabled && sipExtension != nil {
+		cellularSIPDeviceID = sipOptions.DeviceID
+		onCellularSIPCall = func(call *server.CellularSIPCall) {
+			sipExtension.IncomingCellular(call.DeviceID, call.ID, call.Caller, call)
+		}
+	}
 	handler, err := server.New(server.Options{
 		Store:               database,
 		Auth:                authService,
@@ -648,12 +682,18 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 		UpdateToken:         strings.TrimSpace(os.Getenv("GITHUB_TOKEN")),
 		HTTPS:               httpsManager,
 		MCP:                 mcpHandlers,
+		ClaimCallMedia:      sipExtension.ClaimMedia,
+		CellularSIPDeviceID: cellularSIPDeviceID,
+		OnCellularSIPCall:   onCellularSIPCall,
+		YakPushSettings:     yakPushSettings,
+		YakPushTester:       sipExtension,
 	})
 	if err != nil {
 		return err
 	}
 	switchESIM = handler.SwitchESIMProfile
-	onIncomingCall = func(ctx context.Context, call ims.ReceivedCall) error {
+	notifyIncomingCall := func(ctx context.Context, call ims.ReceivedCall) error {
+		sipExtension.Incoming(call.DeviceID, call.CallID, call.Caller)
 		deviceConfig, _ := database.Device(ctx, call.DeviceID)
 		handler.NotifyIncomingCall(ctx, server.IncomingCallNotification{
 			DeviceID:    call.DeviceID,
@@ -666,6 +706,7 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 		})
 		return nil
 	}
+	onIncomingCall.Store(&notifyIncomingCall)
 	go handler.StartLogRetentionLoop(pollContext, time.Minute)
 	go handler.StartSMSOtpRetentionLoop(pollContext, time.Minute)
 	handler.StartSSOCleanup(pollContext)
@@ -673,6 +714,9 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 	handler.StartCellularDataReconciler(pollContext)
 	handler.StartTelegramBot(pollContext)
 	handler.StartSMSNotificationDispatchers(pollContext)
+	if sipExtension != nil && (sipOptions.YakSMS || yakPushSettings != nil) {
+		handler.StartYakSMSNotifications(pollContext, sipOptions.DeviceID, sipExtension.NotifySMS)
+	}
 	go handler.StartCellularCallMonitor(pollContext)
 	handler.StartAutomaticTasks(pollContext)
 

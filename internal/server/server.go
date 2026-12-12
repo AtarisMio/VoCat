@@ -23,6 +23,7 @@ import (
 	"vocat/internal/extensions"
 	"vocat/internal/httpsmode"
 	"vocat/internal/loghub"
+	"vocat/internal/sipbridge/yakpush"
 	"vocat/internal/sso"
 	"vocat/internal/store"
 	"vocat/internal/update"
@@ -56,6 +57,13 @@ type Options struct {
 	MCP *MCPHandlers
 	// SSO optionally injects a flow service for protocol and browser tests.
 	SSO *sso.Service
+	// ClaimCallMedia coordinates a browser audio session with a configured SIP extension.
+	ClaimCallMedia func(deviceID, callID string) (release func(), ok bool)
+	// OnCellularSIPCall hands ownership of a detected ringing call to the SIP bridge.
+	CellularSIPDeviceID string
+	OnCellularSIPCall   func(*CellularSIPCall)
+	YakPushSettings     *yakpush.Settings
+	YakPushTester       yakPushTester
 }
 
 // Server is the single HTTP handler for the JSON API and embedded SPA.
@@ -75,6 +83,13 @@ type Server struct {
 	secureCookies       bool
 	maxRequestBodyBytes int64
 	startedAt           time.Time
+	claimCallMedia      func(deviceID, callID string) (func(), bool)
+	cellularSIPDeviceID string
+	onCellularSIPCall   func(*CellularSIPCall)
+	yakPushSettings     *yakpush.Settings
+	yakPushTester       yakPushTester
+	cellularSIPMu       sync.Mutex
+	cellularSIPRing     cellularSIPRing
 	handler             http.Handler
 	e911Sessions        *e911SessionManager
 	accessMu            sync.RWMutex
@@ -162,6 +177,11 @@ func New(options Options) (*Server, error) {
 		secureCookies:       options.SecureCookies,
 		maxRequestBodyBytes: options.MaxRequestBodyBytes,
 		startedAt:           time.Now().UTC(),
+		claimCallMedia:      options.ClaimCallMedia,
+		cellularSIPDeviceID: options.CellularSIPDeviceID,
+		onCellularSIPCall:   options.OnCellularSIPCall,
+		yakPushSettings:     options.YakPushSettings,
+		yakPushTester:       options.YakPushTester,
 		e911Sessions:        newE911SessionManager(),
 		loginLimiter:        newLoginRateLimiter(),
 		extensions:          options.Extensions,

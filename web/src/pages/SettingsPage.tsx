@@ -37,6 +37,7 @@ import { DeviceQuotaCard } from "../components/settings/DeviceQuotaCard";
 import { SMSRateLimitCard } from "../components/settings/SMSRateLimitCard";
 import { SMSAutoClearCard } from "../components/settings/SMSAutoClearCard";
 import { SMSOtpCleanupCard } from "../components/settings/SMSOtpCleanupCard";
+import { YakPushCard } from "../components/settings/YakPushCard";
 
 import { VoWiFiMTUCard } from "../components/settings/VoWiFiMTUCard";
 
@@ -880,6 +881,7 @@ export default function SettingsPage() {
           </>
         ) : null}
 
+        <YakPushCard />
         <div className="notify-card ui-card group relative overflow-hidden p-8 lg:col-span-2">
           <CardDecor />
           <div className="relative z-10 mb-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
