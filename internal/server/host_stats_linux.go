@@ -193,12 +193,10 @@ func readHostDisk() (percent float64, used, total uint64) {
 	return percent, used, total
 }
 
-// readHostNetTotals sums rx/tx counters across physical host interfaces.
-func readHostNetTotals() (rx, tx uint64, ok bool) {
+func readHostNetTotals(netInterface string) (rx, tx uint64, ok bool) {
 	raw, err := os.ReadFile("/proc/net/dev")
 	if err != nil {
 		return 0, 0, false
 	}
-	rx, tx = parseNetDevCounters(string(raw))
-	return rx, tx, true
+	return parseNetDevCounters(string(raw), netInterface)
 }

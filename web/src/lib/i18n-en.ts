@@ -1219,6 +1219,7 @@ export const EN_DICT: Record<string, string> = {
   "等待采样": "Waiting for samples",
   "网卡接口": "Network Interface",
   "网络": "Network",
+  "WAN 网络": "WAN network",
 	"数据会话": "Data session",
 	"正在开启": "Starting",
 	"正在关闭": "Stopping",

@@ -28,6 +28,8 @@ type hostPerfSnapshot struct {
 	DiskTotal     uint64  `json:"disk_total_bytes"`
 	NetRxBps      float64 `json:"net_rx_bps"`
 	NetTxBps      float64 `json:"net_tx_bps"`
+	NetInterface  string  `json:"net_interface,omitempty"`
+	NetAvailable  bool    `json:"net_available"`
 }
 
 // hostCPUTimes is one cumulative /proc/stat reading: idle already includes
@@ -56,19 +58,45 @@ const (
 // counters. Like liveNetTracker it is driven on demand by dashboard polling,
 // so no background goroutine is required.
 type hostStatsSampler struct {
-	mu        sync.Mutex
-	static    *hostStaticInfo
-	sampledAt time.Time
-	prevCPU   hostCPUTimes
-	prevNetRx uint64
-	prevNetTx uint64
-	lastCPU   float64
-	lastRxBps float64
-	lastTxBps float64
+	mu           sync.Mutex
+	static       *hostStaticInfo
+	cpuSampledAt time.Time
+	prevCPU      hostCPUTimes
+	lastCPU      float64
+	netInterface string
+	network      hostNetSample
 }
 
-func newHostStatsSampler() *hostStatsSampler {
-	return &hostStatsSampler{}
+type hostNetSample struct {
+	sampledAt time.Time
+	prevRx    uint64
+	prevTx    uint64
+	rxBps     float64
+	txBps     float64
+	available bool
+}
+
+func (n *hostNetSample) observe(now time.Time, rx, tx uint64, ok bool) {
+	if !ok {
+		*n = hostNetSample{}
+		return
+	}
+	gap := now.Sub(n.sampledAt)
+	if n.sampledAt.IsZero() || gap > hostStatsMaxGap || rx < n.prevRx || tx < n.prevTx {
+		*n = hostNetSample{sampledAt: now, prevRx: rx, prevTx: tx}
+		return
+	}
+	if gap < hostStatsMinGap {
+		return
+	}
+	n.rxBps = float64(rx-n.prevRx) / gap.Seconds()
+	n.txBps = float64(tx-n.prevTx) / gap.Seconds()
+	n.sampledAt, n.prevRx, n.prevTx = now, rx, tx
+	n.available = true
+}
+
+func newHostStatsSampler(netInterface string) *hostStatsSampler {
+	return &hostStatsSampler{netInterface: strings.TrimSpace(netInterface)}
 }
 
 // handleDashboardHost serves the dashboard host card: static hardware identity
@@ -103,57 +131,34 @@ func (s *hostStatsSampler) perf() hostPerfSnapshot {
 
 	now := time.Now()
 	cpu, cpuOK := readHostCPUTimes()
-	rx, tx, netOK := readHostNetTotals()
+	rx, tx, netOK := readHostNetTotals(s.netInterface)
 
 	// No usable baseline yet (first request, or the tab was hidden past the
 	// max gap): establish one, then re-read after a short interval so the
 	// first dashboard paint already reports real numbers.
-	needBaseline := s.sampledAt.IsZero() || now.Sub(s.sampledAt) > hostStatsMaxGap
-	if needBaseline && (cpuOK || netOK) {
-		s.sampledAt = now
-		if cpuOK {
-			s.prevCPU = cpu
-		}
-		if netOK {
-			s.prevNetRx, s.prevNetTx = rx, tx
-		}
+	needCPUBaseline := cpuOK && (s.cpuSampledAt.IsZero() || now.Sub(s.cpuSampledAt) > hostStatsMaxGap)
+	needNetBaseline := netOK && (s.network.sampledAt.IsZero() || now.Sub(s.network.sampledAt) > hostStatsMaxGap)
+	if needCPUBaseline {
+		s.cpuSampledAt, s.prevCPU = now, cpu
+	}
+	if needCPUBaseline || needNetBaseline {
+		s.network.observe(now, rx, tx, netOK)
 		time.Sleep(hostStatsFirstSample)
 		now = time.Now()
-		if next, ok := readHostCPUTimes(); ok {
-			cpu, cpuOK = next, true
-		}
-		if nextRx, nextTx, ok := readHostNetTotals(); ok {
-			rx, tx, netOK = nextRx, nextTx, true
-		}
+		cpu, cpuOK = readHostCPUTimes()
+		rx, tx, netOK = readHostNetTotals(s.netInterface)
 	}
 
 	memPercent, memUsed, memTotal := readHostMemory()
 	diskPercent, diskUsed, diskTotal := readHostDisk()
 
-	gap := now.Sub(s.sampledAt)
-	if gap >= hostStatsMinGap && (cpuOK || netOK) {
-		if cpuOK {
-			if busyDelta, totalDelta := cpuDelta(s.prevCPU, cpu); totalDelta > 0 {
-				s.lastCPU = clampPercent(float64(busyDelta) * 100 / float64(totalDelta))
-			}
-			s.prevCPU = cpu
+	if cpuOK && now.Sub(s.cpuSampledAt) >= hostStatsMinGap {
+		if busyDelta, totalDelta := cpuDelta(s.prevCPU, cpu); !s.cpuSampledAt.IsZero() && totalDelta > 0 {
+			s.lastCPU = clampPercent(float64(busyDelta) * 100 / float64(totalDelta))
 		}
-		if netOK {
-			// Counter resets (interface flap) must not produce a giant spike.
-			if rx >= s.prevNetRx {
-				s.lastRxBps = float64(rx-s.prevNetRx) / gap.Seconds()
-			} else {
-				s.lastRxBps = 0
-			}
-			if tx >= s.prevNetTx {
-				s.lastTxBps = float64(tx-s.prevNetTx) / gap.Seconds()
-			} else {
-				s.lastTxBps = 0
-			}
-			s.prevNetRx, s.prevNetTx = rx, tx
-		}
-		s.sampledAt = now
+		s.cpuSampledAt, s.prevCPU = now, cpu
 	}
+	s.network.observe(now, rx, tx, netOK)
 
 	return hostPerfSnapshot{
 		CPUPercent:    s.lastCPU,
@@ -163,8 +168,10 @@ func (s *hostStatsSampler) perf() hostPerfSnapshot {
 		DiskPercent:   diskPercent,
 		DiskUsed:      diskUsed,
 		DiskTotal:     diskTotal,
-		NetRxBps:      s.lastRxBps,
-		NetTxBps:      s.lastTxBps,
+		NetRxBps:      s.network.rxBps,
+		NetTxBps:      s.network.txBps,
+		NetInterface:  s.netInterface,
+		NetAvailable:  s.network.available,
 	}
 }
 
@@ -219,12 +226,20 @@ func hostNetInterfaceCounted(name string) bool {
 	return true
 }
 
-// parseNetDevCounters sums rx/tx bytes across counted interfaces in
-// /proc/net/dev content.
-func parseNetDevCounters(content string) (rx, tx uint64) {
+// parseNetDevCounters reads one named interface or sums the eligible host
+// interfaces when no interface is configured.
+func parseNetDevCounters(content, netInterface string) (rx, tx uint64, ok bool) {
 	for _, line := range strings.Split(content, "\n") {
 		name, rest, found := strings.Cut(line, ":")
-		if !found || !hostNetInterfaceCounted(name) {
+		if !found {
+			continue
+		}
+		name = strings.TrimSpace(name)
+		if netInterface != "" {
+			if name != netInterface {
+				continue
+			}
+		} else if !hostNetInterfaceCounted(name) {
 			continue
 		}
 		fields := strings.Fields(rest)
@@ -238,8 +253,9 @@ func parseNetDevCounters(content string) (rx, tx uint64) {
 		}
 		rx += rxBytes
 		tx += txBytes
+		ok = true
 	}
-	return rx, tx
+	return rx, tx, ok
 }
 
 func parseUint(text string) (uint64, bool) {

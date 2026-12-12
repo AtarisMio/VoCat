@@ -44,6 +44,7 @@ function UsageBar({ label, percent, detail }: { label: string; percent: number; 
 // 性能信息卡：CPU / 内存 / 硬盘进度条 + 实时网络上下行速率。
 export function HostPerfCard({ perf }: { perf?: DashboardHostPerf | null }) {
   const { t } = useI18n();
+  const networkSample = perf?.netAvailable === false ? null : perf;
   return (
     <div className="ui-panel p-4">
       <div className="mb-3 flex items-center gap-2">
@@ -63,15 +64,17 @@ export function HostPerfCard({ perf }: { perf?: DashboardHostPerf | null }) {
           detail={perf && perf.diskTotalBytes > 0 ? `${formatBytes(perf.diskUsedBytes)} / ${formatBytes(perf.diskTotalBytes)}` : undefined}
         />
         <div className="flex items-center justify-between gap-2 pt-0.5">
-          <span className="text-xs text-gray-400">{t("网络")}</span>
+          <span className="text-xs text-gray-400" title={perf?.netInterface}>
+            {t(perf?.netInterface ? "WAN 网络" : "网络")}
+          </span>
           <span className="flex items-center gap-3 text-xs font-semibold tabular-nums">
             <span className="flex items-center gap-1 text-sky-600 dark:text-sky-400" title={t("实时上传速率")}>
               <ArrowUpRegular className="h-3.5 w-3.5" />
-              {formatBytes(perf?.netTxBps ?? 0)}/s
+              {networkSample ? `${formatBytes(networkSample.netTxBps)}/s` : "—"}
             </span>
             <span className="flex items-center gap-1 text-emerald-600 dark:text-emerald-400" title={t("实时下载速率")}>
               <ArrowDownRegular className="h-3.5 w-3.5" />
-              {formatBytes(perf?.netRxBps ?? 0)}/s
+              {networkSample ? `${formatBytes(networkSample.netRxBps)}/s` : "—"}
             </span>
           </span>
         </div>

@@ -215,6 +215,8 @@ export interface DashboardHostPerf {
   diskTotalBytes: number;
   netRxBps: number;
   netTxBps: number;
+  netAvailable?: boolean;
+  netInterface?: string;
 }
 
 export interface DashboardHost {

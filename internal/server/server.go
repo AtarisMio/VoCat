@@ -64,6 +64,8 @@ type Options struct {
 	OnCellularSIPCall   func(*CellularSIPCall)
 	YakPushSettings     *yakpush.Settings
 	YakPushTester       yakPushTester
+	// HostNetworkInterface selects the WAN link for dashboard traffic rates.
+	HostNetworkInterface string
 }
 
 // Server is the single HTTP handler for the JSON API and embedded SPA.
@@ -192,7 +194,7 @@ func New(options Options) (*Server, error) {
 		https:               options.HTTPS,
 		mcp:                 options.MCP,
 		netTraffic:          newLiveNetTracker(),
-		hostStats:           newHostStatsSampler(),
+		hostStats:           newHostStatsSampler(options.HostNetworkInterface),
 		publicIPs:           make(map[string]cachedPublicIP),
 		smsStorage:          make(map[string]device.SMSStorageUsage),
 		lookupPublicIP:      exportproxy.LookupPublicIP,

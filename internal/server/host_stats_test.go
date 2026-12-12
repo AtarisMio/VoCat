@@ -2,6 +2,7 @@ package server
 
 import (
 	"testing"
+	"time"
 )
 
 func TestParseCPUTimes(t *testing.T) {
@@ -60,10 +61,58 @@ br-lan:    1000       1    0    0    0     0          0         0     2000      
 vocat50a684ceb0: 500 1    0    0    0     0          0         0      600       2    0    0    0     0       0          0
  wwan0:     700       1    0    0    0     0          0         0      800       2    0    0    0     0       0          0
 `
-	rx, tx := parseNetDevCounters(content)
+	rx, tx, ok := parseNetDevCounters(content, "")
 	// Only eth0 and wwan0 count; lo, br-lan, utun and vocat are virtual.
-	if rx != 800 || tx != 1000 {
-		t.Fatalf("rx,tx = %d,%d, want 800,1000", rx, tx)
+	if !ok || rx != 800 || tx != 1000 {
+		t.Fatalf("rx,tx,ok = %d,%d,%t, want 800,1000,true", rx, tx, ok)
+	}
+}
+
+func TestParseWANNetDevCounters(t *testing.T) {
+	content := `
+     eth2: 3200000 0 0 0 0 0 0 0 3200000
+eth2.4000: 3200000 0 0 0 0 0 0 0 0
+eth2.3964:       0 0 0 0 0 0 0 0 3200000
+ pppoe-wan:  58000 0 0 0 0 0 0 0 14000
+    wwan0:       0 0 0 0 0 0 0 0 0
+`
+	rx, tx, ok := parseNetDevCounters(content, "pppoe-wan")
+	if !ok || rx != 58_000 || tx != 14_000 {
+		t.Fatalf("WAN rx,tx,ok = %d,%d,%t, want 58000,14000,true", rx, tx, ok)
+	}
+	if rx, tx, ok := parseNetDevCounters(content, "pppoe"); ok || rx != 0 || tx != 0 {
+		t.Fatalf("missing exact interface returned rx,tx,ok = %d,%d,%t", rx, tx, ok)
+	}
+	if rx, tx, ok := parseNetDevCounters(content, "wwan0"); !ok || rx != 0 || tx != 0 {
+		t.Fatalf("idle interface returned rx,tx,ok = %d,%d,%t", rx, tx, ok)
+	}
+}
+
+func TestHostNetSampleRebaselines(t *testing.T) {
+	var sample hostNetSample
+	at := time.Unix(10, 0)
+	for _, step := range []struct {
+		name           string
+		offset         time.Duration
+		rx, tx         uint64
+		ok             bool
+		wantRx, wantTx float64
+		wantAvailable  bool
+	}{
+		{"initial baseline", 0, 20000, 40000, true, 0, 0, false},
+		{"valid rates", time.Second, 21000, 42000, true, 1000, 2000, true},
+		{"fast poll keeps rates", 1100 * time.Millisecond, 21200, 43100, true, 1000, 2000, true},
+		{"interface missing", 2 * time.Second, 0, 0, false, 0, 0, false},
+		{"interface returns", 3 * time.Second, 50000, 60000, true, 0, 0, false},
+		{"idle interface", 4 * time.Second, 50000, 60000, true, 0, 0, true},
+		{"counter reset", 5 * time.Second, 10000, 61000, true, 0, 0, false},
+		{"next interval", 7 * time.Second, 14000, 63000, true, 2000, 1000, true},
+		{"long pause", 30 * time.Second, 80000, 90000, true, 0, 0, false},
+	} {
+		sample.observe(at.Add(step.offset), step.rx, step.tx, step.ok)
+		if sample.available != step.wantAvailable || sample.rxBps != step.wantRx || sample.txBps != step.wantTx {
+			t.Errorf("%s: rx,tx,available = %g,%g,%t, want %g,%g,%t", step.name, sample.rxBps, sample.txBps, sample.available, step.wantRx, step.wantTx, step.wantAvailable)
+		}
 	}
 }
 
