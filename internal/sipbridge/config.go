@@ -10,14 +10,18 @@ import (
 
 	"vocat/internal/sipbridge/endpoint"
 	"vocat/internal/sipbridge/yakpush"
+	"vocat/internal/store"
 )
 
 type Options struct {
-	DeviceID    string
-	Endpoint    endpoint.Config
-	YakPush     *yakpush.Client
-	YakSMS      bool
-	YakSettings *yakpush.Settings
+	DeviceID        string
+	Endpoint        endpoint.Config
+	YakPush         *yakpush.Client
+	YakSMS          bool
+	YakSettings     *yakpush.Settings
+	SettingsStore   *store.Store
+	ClientCAKeyFile string
+	WebSetup        bool
 }
 
 // FromEnvironment leaves the listener off unless a LAN address is configured.
@@ -39,9 +43,7 @@ func FromEnvironment(getenv func(string) string) (*Options, error) {
 		return nil, fmt.Errorf("VOCAT_SIP_LAN must be a private IPv4 subnet containing VOCAT_SIP_LISTEN")
 	}
 	extension := strings.TrimSpace(getenv("VOCAT_SIP_EXTENSION"))
-	if len(extension) < 1 || len(extension) > 16 || strings.ContainsFunc(extension, func(r rune) bool {
-		return r < '0' || r > '9'
-	}) {
+	if !validExtension(extension) {
 		return nil, fmt.Errorf("VOCAT_SIP_EXTENSION must contain 1 to 16 decimal digits")
 	}
 	device := strings.TrimSpace(getenv("VOCAT_SIP_DEVICE"))
@@ -58,7 +60,7 @@ func FromEnvironment(getenv func(string) string) (*Options, error) {
 		if err != nil || len(verifier) != 16 {
 			return nil, fmt.Errorf("VOCAT_SIP_HA1 must be a 32-character hexadecimal verifier")
 		}
-	} else if len(password) < 16 || len(password) > 256 || strings.ContainsAny(password, "\r\n\x00") {
+	} else if !validPassword(password) {
 		return nil, fmt.Errorf("VOCAT_SIP_PASSWORD must be 16 to 256 bytes without line breaks")
 	}
 	push, sms, err := yakPushFromEnvironment(getenv)
@@ -70,15 +72,24 @@ func FromEnvironment(getenv func(string) string) (*Options, error) {
 		return nil, err
 	}
 	return &Options{
-		DeviceID:    device,
-		YakPush:     push,
-		YakSMS:      sms,
-		YakSettings: settings,
+		ClientCAKeyFile: strings.TrimSpace(getenv("VOCAT_SIP_TLS_CLIENT_CA_KEY_FILE")),
+		DeviceID:        device,
+		YakPush:         push,
+		YakSMS:          sms,
+		YakSettings:     settings,
 		Endpoint: endpoint.Config{
 			Listen: address, Allowed: lan.Masked(), Extension: extension, Password: password, DigestHA1: ha1,
 			TLS: tlsSettings,
 		},
 	}, nil
+}
+
+func validPassword(password string) bool {
+	return len(password) >= 16 && len(password) <= 256 && !strings.ContainsAny(password, "\r\n\x00")
+}
+
+func validExtension(extension string) bool {
+	return len(extension) > 0 && len(extension) <= 16 && strings.Trim(extension, "0123456789") == ""
 }
 
 func yakSettingsFromEnvironment(getenv func(string) string, push *yakpush.Client) (*yakpush.Settings, error) {

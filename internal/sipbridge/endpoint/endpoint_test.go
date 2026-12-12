@@ -2,6 +2,8 @@ package endpoint
 
 import (
 	"context"
+	"crypto/md5"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -15,7 +17,7 @@ import (
 	"github.com/icholy/digest"
 )
 
-const testPassword = "test-device-password"
+var testPassword = rand.Text()
 
 func testEndpoint(t *testing.T, allowed string) *Endpoint {
 	t.Helper()
@@ -309,7 +311,34 @@ func writePhoneResponse(t *testing.T, phone *net.UDPConn, request, status, conte
 	}
 }
 
-const testDigestHA1 = "9ac499c277ac3995c4dd2353c373941e"
+var testDigestHA1 = fmt.Sprintf("%x", md5.Sum([]byte("1001:VoCat:"+testPassword)))
+
+func TestVerifierAndUDPListenerReplacement(t *testing.T) {
+	e := testEndpoint(t, "127.0.0.1/32")
+	phone := testPhone(t, e.address)
+	registerPhone(t, e, phone)
+	e.Close()
+	if _, ok := e.Lookup(); ok {
+		t.Fatal("closed UDP endpoint retained a registration")
+	}
+
+	cfg := Config{Listen: e.address, Allowed: e.allowed, Extension: "1001", Password: testPassword}
+	verifier, err := cfg.Verifier()
+	if err != nil || verifier != testDigestHA1 {
+		t.Fatalf("failed to derive Digest verifier: %v", err)
+	}
+	replacement, err := Start(t.Context(), Config{
+		Listen: cfg.Listen, Allowed: cfg.Allowed, Extension: cfg.Extension, DigestHA1: verifier,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replacement.Close()
+	if _, ok := replacement.Lookup(); ok {
+		t.Fatal("registration was transferred across listener replacement")
+	}
+	registerPhone(t, replacement, phone)
+}
 
 func TestRegistrationWithPrecomputedHA1(t *testing.T) {
 	e, err := Start(t.Context(), Config{

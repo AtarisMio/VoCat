@@ -15,7 +15,7 @@ func TestLocalSIPTestCallPlaysToneAndHangsUp(t *testing.T) {
 	phone := &toneTestPhone{done: make(chan struct{})}
 	bridge := &Bridge{
 		ctx: ctx,
-		dial: func(ctx context.Context, caller string) (phoneLeg, error) {
+		dial: func(ctx context.Context, _ string, caller string) (phoneLeg, error) {
 			if caller != endpoint.TestCaller {
 				t.Fatalf("unexpected SIP caller for local test: %q", caller)
 			}
@@ -42,7 +42,7 @@ func TestRealCallCancelsTestAndRetainsPriority(t *testing.T) {
 	dialing, released := make(chan struct{}), make(chan struct{})
 	bridge := &Bridge{
 		ctx: ctx,
-		dial: func(ctx context.Context, _ string) (phoneLeg, error) {
+		dial: func(ctx context.Context, _ string, _ string) (phoneLeg, error) {
 			close(dialing)
 			<-ctx.Done()
 			close(released)
@@ -57,7 +57,7 @@ func TestRealCallCancelsTestAndRetainsPriority(t *testing.T) {
 	}
 	started, finish := make(chan struct{}), make(chan struct{})
 	defer close(finish)
-	if !bridge.queue(func() {
+	if !bridge.queue(bridge.DeviceID(), func(string) {
 		close(started)
 		<-finish
 	}) {
@@ -85,7 +85,7 @@ func TestSIPTestCallHonorsHandsetHangup(t *testing.T) {
 	defer cancel()
 	phone := &toneTestPhone{done: make(chan struct{})}
 	close(phone.done)
-	bridge := &Bridge{ctx: ctx, dial: func(context.Context, string) (phoneLeg, error) { return phone, nil }}
+	bridge := &Bridge{ctx: ctx, dial: func(context.Context, string, string) (phoneLeg, error) { return phone, nil }}
 	if err := bridge.TestCall(ctx); !errors.Is(err, errTestCallEnded) || !phone.closed || phone.frames != 0 {
 		t.Fatalf("handset hangup returned %v, closed=%t frames=%d", err, phone.closed, phone.frames)
 	}

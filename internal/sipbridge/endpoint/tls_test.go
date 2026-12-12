@@ -163,6 +163,93 @@ func TestMutualTLSRequiresClientCA(t *testing.T) {
 	}
 }
 
+func TestServerTLSRequiresDigestAndClosesHandsetsBeforeRebind(t *testing.T) {
+	ca := newTestCertificate(t, nil, 1, 0)
+	server := newTestCertificate(t, &ca, 2, x509.ExtKeyUsageServerAuth)
+	settings := testTLSFiles(t, server, ca)
+	settings.ClientCAFile = ""
+	settings.DisableClientAuth = true
+	settings.ServerName = "wrong.example"
+	if err := settings.Validate(); err == nil {
+		t.Fatal("server-only TLS ignored certificate hostname mismatch")
+	}
+	settings.ServerName = "127.0.0.1"
+	if err := settings.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{
+		Listen: netip.MustParseAddrPort("127.0.0.1:0"), Allowed: netip.MustParsePrefix("127.0.0.1/32"),
+		Extension: "1001", Password: testPassword, TLS: settings,
+	}
+	e, err := Start(t.Context(), cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !e.Secure() {
+		t.Fatal("server-only TLS reported an insecure transport")
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(ca.cert)
+	phone := testTLSPhone(t, e.address, &tls.Config{
+		RootCAs: roots, MinVersion: tls.VersionTLS12, ServerName: settings.ServerName,
+	})
+	reader := bufio.NewReader(phone)
+	if _, err := io.WriteString(phone, tlsRegister(phone, 1, "")); err != nil {
+		t.Fatal(err)
+	}
+	challenge := readTLSMessage(t, reader)
+	checkResponse(t, challenge, 401)
+	if _, ok := e.Lookup(); ok {
+		t.Fatal("server-only TLS allowed an unauthenticated registration")
+	}
+	if _, err := io.WriteString(phone, tlsRegister(phone, 2, credentials(t, challenge, testPassword))); err != nil {
+		t.Fatal(err)
+	}
+	checkResponse(t, readTLSMessage(t, reader), 200)
+	binding, ok := e.Lookup()
+	if !ok || binding.flow == nil || !binding.flow.registered.Load() {
+		t.Fatal("expected a Digest-authenticated TLS connection")
+	}
+
+	// A second handset is idle in the middle of its TLS handshake.
+	idle, err := net.DialTimeout("tcp4", e.address.String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idle.Close()
+	if _, err := idle.Write([]byte{0x16}); err != nil {
+		t.Fatal(err)
+	}
+	go e.Close()
+	select {
+	case <-e.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("endpoint failed to close with an idle connection")
+	}
+	e.Close()
+	if _, ok := e.Lookup(); ok {
+		t.Fatal("registration survived endpoint shutdown")
+	}
+	select {
+	case <-binding.flow.done:
+	default:
+		t.Fatal("endpoint finished before closing its TLS flow")
+	}
+	if err := idle.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := idle.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("idle connection not closed: %v", err)
+	}
+	cfg.Listen = e.address
+	cfg.TLS = testTLSFiles(t, server, ca)
+	replacement, err := Start(t.Context(), cfg, nil)
+	if err != nil {
+		t.Fatalf("failed to rebind using mutual TLS: %v", err)
+	}
+	replacement.Close()
+}
+
 func TestSIPTLSLoadsRenewedCertificate(t *testing.T) {
 	ca := newTestCertificate(t, nil, 1, 0)
 	original := newTestCertificate(t, &ca, 2, x509.ExtKeyUsageServerAuth)

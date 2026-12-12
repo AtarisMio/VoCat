@@ -24,7 +24,9 @@ type activeTestCall struct {
 
 // TestCall rings the configured SIP extension and plays an audio test tone
 // after the handset answers. It uses no carrier call or modem audio.
-func (b *Bridge) TestCall(ctx context.Context) (err error) {
+func (b *Bridge) TestCall(ctx context.Context) error { return b.TestExtension(ctx, "") }
+
+func (b *Bridge) TestExtension(ctx context.Context, extension string) (err error) {
 	if b == nil || b.dial == nil || b.ctx == nil || b.ctx.Err() != nil {
 		return ErrTestCallUnavailable
 	}
@@ -40,6 +42,14 @@ func (b *Bridge) TestCall(ctx context.Context) (err error) {
 	}
 	test := &activeTestCall{cancel: cancel, done: make(chan struct{})}
 	b.mu.Lock()
+	if b.listener != nil && extension == "" {
+		extension = b.listener.current.Extension
+	}
+	_, known := b.routeLocked(extension)
+	if b.listener != nil && (!known || !b.listener.running()) {
+		b.mu.Unlock()
+		return ErrTestCallUnavailable
+	}
 	if b.busy || b.test != nil {
 		b.mu.Unlock()
 		return ErrTestCallBusy
@@ -54,7 +64,7 @@ func (b *Bridge) TestCall(ctx context.Context) (err error) {
 	}()
 
 	ringCtx, stopRinging := context.WithTimeout(callCtx, testRingTimeout)
-	phone, err := b.dial(ringCtx, endpoint.TestCaller)
+	phone, err := b.dial(ringCtx, extension, endpoint.TestCaller)
 	stopRinging()
 	if err != nil {
 		if cause := context.Cause(callCtx); cause != nil {

@@ -42,14 +42,43 @@ type Config struct {
 	// It can be configured in place of Password.
 	DigestHA1 string
 	TLS       *TLSConfig
+	// Additional maps each secondary extension to its own Digest HA1.
+	Additional     map[string]string
+	DisablePrimary bool
+	// OnInvite is called only for authenticated requests from a registered flow.
+	OnInvite func(context.Context, IncomingInvite)
+}
+
+// IncomingInvite is an authenticated, phone-originated call request.
+// The handler owns the call until it rejects it or the established dialog ends.
+type IncomingInvite struct {
+	Extension string
+	Number    string
+	Peer      netip.Addr
+	SDP       []byte
+	// Current verifies that the authenticated registration still exists.
+	// Check it when reserving the dial route after a settings update.
+	Current func() bool
+	Answer  func([]byte) (done <-chan struct{}, hangup func(), err error)
+	Reject  func(int)
+	Ringing func()
+}
+
+// Verifier returns the normalized Digest HA1 used for handset authentication.
+func (cfg Config) Verifier() (string, error) {
+	return digestVerifier(cfg)
 }
 
 // Binding identifies the registered phone's observed source address.
 type Binding struct {
-	IP   netip.Addr
-	peer netip.AddrPort
-	user string
-	flow *tlsFlow
+	IP        netip.Addr
+	extension string
+	peer      netip.AddrPort
+	user      string
+	flow      *tlsFlow
+	// A refresh preserves the binding. Unregistering and then registering
+	// again on the same connection must not revive pending calls.
+	registeredAt time.Time
 }
 
 type registration struct {
@@ -65,16 +94,71 @@ type Endpoint struct {
 	hostname  string
 	transport string
 	allowed   netip.Prefix
-	extension string
-	ha1       string
+	onInvite  func(context.Context, IncomingInvite)
 	client    *sipgo.Client
 	ctx       context.Context
+	cancel    context.CancelFunc
+	done      chan struct{}
 	logger    *slog.Logger
 
-	mu      sync.Mutex
-	auth    map[string]nonce
-	binding *registration
-	dialogs map[string]*Dialog
+	mu        sync.Mutex
+	extension string
+	verifiers map[string]string
+	auth      map[string]nonce
+	bindings  map[string]*registration
+	dialogs   map[string]*Dialog
+}
+
+func (cfg Config) accountVerifiers() (map[string]string, error) {
+	if !extensionPattern.MatchString(cfg.Extension) {
+		return nil, errors.New("SIP extension must contain 1 to 16 decimal digits")
+	}
+	ha1, err := cfg.Verifier()
+	if err != nil {
+		return nil, err
+	}
+	verifiers := make(map[string]string, len(cfg.Additional)+1)
+	if !cfg.DisablePrimary {
+		verifiers[cfg.Extension] = ha1
+	}
+	for ext, raw := range cfg.Additional {
+		if ext == cfg.Extension || !extensionPattern.MatchString(ext) {
+			return nil, errors.New("invalid or duplicate SIP extension")
+		}
+		verifier, err := (Config{Extension: ext, DigestHA1: raw}).Verifier()
+		if err != nil {
+			return nil, err
+		}
+		verifiers[ext] = verifier
+	}
+	return verifiers, nil
+}
+
+// ReplaceAccounts atomically updates only extension credentials and the
+// primary account. Callers must serialize account changes with call setup.
+// Existing TLS connections, unchanged registrations and their nonces survive.
+func (e *Endpoint) ReplaceAccounts(cfg Config) error {
+	verifiers, err := cfg.accountVerifiers()
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.ctx.Err(); err != nil {
+		return err
+	}
+	for extension := range e.bindings {
+		if verifiers[extension] != e.verifiers[extension] {
+			delete(e.bindings, extension)
+		}
+	}
+	for key, issued := range e.auth {
+		if verifiers[issued.extension] != e.verifiers[issued.extension] {
+			delete(e.auth, key)
+		}
+	}
+	e.extension, e.verifiers = cfg.Extension, verifiers
+	return nil
 }
 
 // Start opens the configured SIP listener. Canceling ctx closes it and the
@@ -86,10 +170,7 @@ func Start(ctx context.Context, cfg Config, logger *slog.Logger) (*Endpoint, err
 	if !cfg.Allowed.IsValid() || !cfg.Allowed.Addr().Is4() || cfg.Allowed.Bits() == 0 {
 		return nil, errors.New("SIP listener requires an allowed IPv4 prefix")
 	}
-	if !extensionPattern.MatchString(cfg.Extension) {
-		return nil, errors.New("SIP extension must contain 1 to 16 decimal digits")
-	}
-	ha1, err := digestVerifier(cfg)
+	verifiers, err := cfg.accountVerifiers()
 	if err != nil {
 		return nil, err
 	}
@@ -152,22 +233,28 @@ func Start(ctx context.Context, cfg Config, logger *slog.Logger) (*Endpoint, err
 
 	ctx, end := context.WithCancel(ctx)
 	e := &Endpoint{
-		address: address, hostname: hostname, transport: transport, allowed: cfg.Allowed, extension: cfg.Extension, ha1: ha1,
-		client: client, ctx: ctx, logger: logger,
+		address: address, hostname: hostname, transport: transport, allowed: cfg.Allowed,
+		extension: cfg.Extension, verifiers: verifiers, onInvite: cfg.OnInvite, bindings: make(map[string]*registration),
+		client: client, ctx: ctx, cancel: end, done: make(chan struct{}), logger: logger,
 		auth: make(map[string]nonce), dialogs: make(map[string]*Dialog),
 	}
 	server.OnRegister(e.register)
 	server.OnOptions(e.options)
 	server.OnBye(e.receiveBye)
-	server.OnInvite(func(req *sip.Request, tx sip.ServerTransaction) {
-		e.respond(req, tx, 403, "Forbidden")
+	server.OnInvite(e.receiveInvite)
+	server.OnAck(e.receiveAck)
+	// sipgo handles matched CANCEL requests inside the INVITE transaction.
+	server.OnCancel(func(req *sip.Request, tx sip.ServerTransaction) {
+		e.respond(req, tx, 481, "Call/Transaction Does Not Exist")
 	})
-	server.OnAck(func(*sip.Request, sip.ServerTransaction) {})
+	closeSocket := sync.OnceFunc(func() { _ = socket.Close() })
+	stop := context.AfterFunc(ctx, closeSocket)
 	go func() {
-		defer end()
+		defer close(e.done)
 		defer ua.Close()
-		stop := context.AfterFunc(ctx, func() { _ = socket.Close() })
+		defer closeSocket()
 		defer stop()
+		defer end()
 		if err := serve(server); err != nil && ctx.Err() == nil {
 			logger.Error("LAN SIP listener stopped", "error", err)
 		}
@@ -175,25 +262,54 @@ func Start(ctx context.Context, cfg Config, logger *slog.Logger) (*Endpoint, err
 	return e, nil
 }
 
-// Secure reports whether the handset transport requires mutual TLS.
+// Close waits for the listener and its accepted connections to close so that
+// a replacement endpoint can bind the same port immediately.
+func (e *Endpoint) Close() {
+	e.cancel()
+	<-e.done
+}
+
+// Done closes after the endpoint has released its listener and SIP transports.
+func (e *Endpoint) Done() <-chan struct{} { return e.done }
+
+// Secure reports whether the handset transport uses TLS.
 func (e *Endpoint) Secure() bool { return e.transport == "TLS" }
 
 // Lookup returns the current unexpired handset registration.
 func (e *Endpoint) Lookup() (Binding, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	active := e.registrationLocked(time.Now())
+	return e.lookupLocked(e.extension)
+}
+
+// LookupExtension resolves an exact SIP account. A missing or expired account
+// never falls back to the primary handset.
+func (e *Endpoint) LookupExtension(extension string) (Binding, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.lookupLocked(extension)
+}
+
+func (e *Endpoint) current(binding Binding) bool {
+	active, ok := e.LookupExtension(binding.extension)
+	return ok && active == binding
+}
+
+func (e *Endpoint) lookupLocked(extension string) (Binding, bool) {
+	active := e.registrationLocked(extension, time.Now())
 	if active == nil || e.ctx.Err() != nil {
 		return Binding{}, false
 	}
 	return active.binding, true
 }
 
-func (e *Endpoint) registrationLocked(now time.Time) *registration {
-	if e.binding != nil && (!now.Before(e.binding.expiry) || !e.bindingActive(e.binding.binding)) {
-		e.binding = nil
+func (e *Endpoint) registrationLocked(extension string, now time.Time) *registration {
+	active := e.bindings[extension]
+	if active != nil && (!now.Before(active.expiry) || !e.bindingActive(active.binding)) {
+		delete(e.bindings, extension)
+		return nil
 	}
-	return e.binding
+	return active
 }
 
 func (e *Endpoint) bindingActive(binding Binding) bool {
@@ -261,7 +377,11 @@ func (e *Endpoint) options(req *sip.Request, tx sip.ServerTransaction) {
 		return
 	}
 	res := e.response(req, 200, "OK")
-	res.AppendHeader(sip.NewHeader("Allow", "REGISTER, OPTIONS, BYE"))
+	allow := "REGISTER, OPTIONS, BYE"
+	if e.onInvite != nil {
+		allow += ", INVITE, ACK, CANCEL"
+	}
+	res.AppendHeader(sip.NewHeader("Allow", allow))
 	e.send(tx, res)
 }
 

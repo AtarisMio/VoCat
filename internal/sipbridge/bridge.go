@@ -32,7 +32,7 @@ type IMSCalls interface {
 	CallMedia(ctx context.Context, deviceID, callID string) (vowifi.CallMedia, error)
 }
 
-// CellularCall identifies a single native inbound voice call and its PCM stream.
+// CellularCall identifies a single native voice call and its PCM stream.
 type CellularCall interface {
 	State(context.Context) (string, error)
 	Answer(context.Context) error
@@ -56,16 +56,18 @@ type Bridge struct {
 	ctx          context.Context
 	deviceID     string
 	ims          IMSCalls
-	dial         func(context.Context, string) (phoneLeg, error)
+	dial         func(context.Context, string, string) (phoneLeg, error)
+	dialCellular CellularDialer
 	logger       *slog.Logger
 	push         *yakpush.Client
 	pushHost     string
 	pushSettings *yakpush.Settings
 
-	mu     sync.Mutex
-	busy   bool
-	claims map[mediaKey]struct{}
-	test   *activeTestCall
+	mu       sync.Mutex
+	listener *listenerSettings
+	busy     bool
+	claims   map[mediaKey]struct{}
+	test     *activeTestCall
 }
 
 type mediaKey struct {
@@ -74,42 +76,58 @@ type mediaKey struct {
 }
 
 func Start(ctx context.Context, options Options, ims IMSCalls, logger *slog.Logger) (*Bridge, error) {
-	service, err := endpoint.Start(ctx, options.Endpoint, logger)
-	if err != nil {
-		return nil, err
+	if logger == nil {
+		logger = slog.Default()
 	}
-	pushHost := options.Endpoint.Listen.Addr().String()
+	local := options.Endpoint.Listen.Addr()
+	pushHost := local.String()
 	if options.Endpoint.TLS != nil && options.Endpoint.TLS.ServerName != "" {
 		pushHost = options.Endpoint.TLS.ServerName
 	}
-	return &Bridge{
+	b := &Bridge{
 		ctx: ctx, deviceID: options.DeviceID, ims: ims, logger: logger,
 		push: options.YakPush, pushHost: pushHost, pushSettings: options.YakSettings,
-		dial: func(ctx context.Context, caller string) (phoneLeg, error) {
-			return dialExtension(ctx, service, options.Endpoint.Listen.Addr(), caller, pushHost, options.YakPush, options.YakSettings, logger)
-		},
-	}, nil
+	}
+	if err := b.startListener(options); err != nil {
+		return nil, err
+	}
+	b.dial = func(ctx context.Context, extension, caller string) (phoneLeg, error) {
+		// queue and TestCall reserve the listener for the entire call.
+		return dialExtension(ctx, b.listener.service, extension, b.listener.current.SRTP, b.listener.base.Listen.Addr(), caller, pushHost, b.push, b.pushSettings, logger)
+	}
+	return b, nil
 }
 
 // NotifySMS delivers a decoded SMS to the explicitly configured self-hosted
 // Yak push server. It does not use the public call wake relay.
 func (b *Bridge) NotifySMS(ctx context.Context, sender, message string) error {
+	_, err := b.sendSMS(ctx, sender, message)
+	return err
+}
+func (b *Bridge) sendSMS(ctx context.Context, sender, message string) (bool, error) {
 	if b == nil || b.push == nil || !b.push.SupportsMessage() {
-		return errors.New("self-hosted Yak message push is unavailable")
+		return false, errors.New("self-hosted Yak message push is unavailable")
 	}
-	notify := func() error { return b.push.NotifyMessage(ctx, pushURI(sender, b.pushHost), message) }
+	sent := false
+	notify := func() error {
+		err := b.push.NotifyMessage(ctx, pushURI(sender, b.pushHost), message)
+		sent = err == nil
+		return err
+	}
 	if b.pushSettings != nil {
-		return b.pushSettings.WithSMS(ctx, notify)
+		err := b.pushSettings.WithSMS(ctx, notify)
+		return sent, err
 	}
-	return notify()
+	err := notify()
+	return sent, err
 }
 
 // Incoming queues ringing without blocking the carrier's SIP receive loop.
 func (b *Bridge) Incoming(deviceID, callID, caller string) {
-	if b == nil || b.deviceID != deviceID || callID == "" {
+	if b == nil || callID == "" {
 		return
 	}
-	b.queue(func() { b.deliver(b.ctx, callID, caller) })
+	b.queue(deviceID, func(ext string) { b.deliver(b.ctx, deviceID, ext, callID, caller) })
 }
 
 // IncomingCellular gives the bridge ownership of the call handle. A browser
@@ -118,17 +136,18 @@ func (b *Bridge) IncomingCellular(deviceID, callID, caller string, call Cellular
 	if call == nil {
 		return
 	}
-	if b == nil || b.deviceID != deviceID || callID == "" || !b.queue(func() {
+	if b == nil || callID == "" || !b.queue(deviceID, func(ext string) {
 		defer call.Close()
-		b.deliverCarrier(b.ctx, callID, caller, call)
+		b.deliverCarrier(b.ctx, deviceID, ext, callID, caller, call)
 	}) {
 		_ = call.Close()
 	}
 }
 
-func (b *Bridge) queue(deliver func()) bool {
+func (b *Bridge) queue(deviceID string, deliver func(string)) bool {
 	b.mu.Lock()
-	if b.busy {
+	extension := b.extensionLocked(deviceID)
+	if b.busy || (b.listener == nil && b.deviceID != deviceID) || (b.listener != nil && (extension == "" || !b.listener.running())) {
 		b.mu.Unlock()
 		return false
 	}
@@ -149,19 +168,22 @@ func (b *Bridge) queue(deliver func()) bool {
 			// same handset for the real call.
 			<-test.done
 		}
-		deliver()
+		deliver(extension)
 	}()
 	return true
 }
 
 // ClaimMedia prevents the browser and extension from consuming the same PCM queue.
 func (b *Bridge) ClaimMedia(deviceID, callID string) (func(), bool) {
-	if b == nil || (b.deviceID != "" && b.deviceID != deviceID) {
+	if b == nil {
 		return func() {}, true
 	}
 	key := mediaKey{deviceID, callID}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if (b.listener == nil && b.deviceID != "" && b.deviceID != deviceID) || (b.listener != nil && b.extensionLocked(deviceID) == "") {
+		return func() {}, true
+	}
 	if _, exists := b.claims[key]; exists {
 		return nil, false
 	}
@@ -179,8 +201,8 @@ func (b *Bridge) ClaimMedia(deviceID, callID string) (func(), bool) {
 	}, true
 }
 
-func (b *Bridge) deliver(ctx context.Context, callID, caller string) {
-	incoming := b.call(callID)
+func (b *Bridge) deliver(ctx context.Context, deviceID, extension, callID, caller string) {
+	incoming := b.call(deviceID, callID)
 	if incoming.State != "ringing" {
 		return
 	}
@@ -188,16 +210,16 @@ func (b *Bridge) deliver(ctx context.Context, callID, caller string) {
 		b.logger.Info("SIP extension skipped call without compatible IMS audio", "codec", incoming.Codec)
 		return
 	}
-	b.deliverCarrier(ctx, callID, caller, imsCall{bridge: b, id: callID})
+	b.deliverCarrier(ctx, deviceID, extension, callID, caller, imsCall{bridge: b, deviceID: deviceID, id: callID})
 }
 
-func (b *Bridge) deliverCarrier(ctx context.Context, callID, caller string, carrier CellularCall) {
+func (b *Bridge) deliverCarrier(ctx context.Context, deviceID, extension, callID, caller string, carrier CellularCall) {
 	state, err := carrier.State(ctx)
 	if err != nil || state != "ringing" {
 		return
 	}
 	ringCtx, stopRinging := watchCall(ctx, carrier, "ringing", ringTimeout)
-	phone, err := b.dial(ringCtx, caller)
+	phone, err := b.dial(ringCtx, extension, caller)
 	stopRinging()
 	if err != nil {
 		if errors.Is(err, endpoint.ErrDeclined) {
@@ -209,7 +231,7 @@ func (b *Bridge) deliverCarrier(ctx context.Context, callID, caller string, carr
 	}
 	defer phone.Close()
 
-	release, ok := b.ClaimMedia(b.deviceID, callID)
+	release, ok := b.ClaimMedia(deviceID, callID)
 	if !ok {
 		return
 	}
@@ -244,30 +266,33 @@ func (b *Bridge) deliverCarrier(ctx context.Context, callID, caller string, carr
 }
 
 type imsCall struct {
-	bridge *Bridge
-	id     string
+	deviceID string
+	bridge   *Bridge
+	id       string
 }
 
-func (c imsCall) State(context.Context) (string, error) { return c.bridge.call(c.id).State, nil }
+func (c imsCall) State(context.Context) (string, error) {
+	return c.bridge.call(c.deviceID, c.id).State, nil
+}
 
 func (c imsCall) Answer(ctx context.Context) error {
-	if c.bridge.call(c.id).State != "ringing" {
+	if c.bridge.call(c.deviceID, c.id).State != "ringing" {
 		return errors.New("IMS call is no longer ringing")
 	}
-	_, err := c.bridge.ims.AnswerCall(ctx, c.bridge.deviceID, c.id)
+	_, err := c.bridge.ims.AnswerCall(ctx, c.deviceID, c.id)
 	return err
 }
 
 func (c imsCall) Hangup(ctx context.Context) error {
-	state := c.bridge.call(c.id).State
+	state := c.bridge.call(c.deviceID, c.id).State
 	if state != "active" && state != "ringing" {
 		return nil
 	}
-	return c.bridge.ims.HangupCall(ctx, c.bridge.deviceID, c.id)
+	return c.bridge.ims.HangupCall(ctx, c.deviceID, c.id)
 }
 
 func (c imsCall) CallMedia(ctx context.Context) (vowifi.CallMedia, error) {
-	stream, err := c.bridge.waitMedia(ctx, c.id)
+	stream, err := c.bridge.waitMedia(ctx, c.deviceID, c.id)
 	if err != nil {
 		return nil, err
 	}
@@ -276,11 +301,11 @@ func (c imsCall) CallMedia(ctx context.Context) (vowifi.CallMedia, error) {
 
 func (imsCall) Close() error { return nil }
 
-func (b *Bridge) call(callID string) vowifi.Call {
+func (b *Bridge) call(deviceID, callID string) vowifi.Call {
 	if b.ims == nil {
 		return vowifi.Call{}
 	}
-	calls, err := b.ims.Calls(b.deviceID)
+	calls, err := b.ims.Calls(deviceID)
 	if err == nil {
 		for _, call := range calls {
 			if call.ID == callID && call.Direction == "incoming" {
@@ -317,13 +342,13 @@ func watchCall(ctx context.Context, call CellularCall, expected string, timeout 
 	return watch, cancel
 }
 
-func (b *Bridge) waitMedia(ctx context.Context, callID string) (vowifi.CallMedia, error) {
+func (b *Bridge) waitMedia(ctx context.Context, deviceID, callID string) (vowifi.CallMedia, error) {
 	ctx, cancel := context.WithTimeout(ctx, mediaTimeout)
 	defer cancel()
 	ticker := time.NewTicker(80 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		carrier, err := b.ims.CallMedia(ctx, b.deviceID, callID)
+		carrier, err := b.ims.CallMedia(ctx, deviceID, callID)
 		if err == nil {
 			switch carrier.Codec() {
 			case "PCMA", "PCMU":
@@ -422,12 +447,14 @@ func cancelWhenPhoneEnds(ctx context.Context, cancel context.CancelFunc, done <-
 
 var errUnregistered = errors.New("SIP extension not registered")
 
+type handsetAudio struct{ *media.Session }
+
 type sipPhone struct {
-	*media.Session
+	handsetAudio
 	dialog *endpoint.Dialog
 }
 
-func dialExtension(ctx context.Context, service *endpoint.Endpoint, local netip.Addr, caller, pushHost string, push *yakpush.Client, settings *yakpush.Settings, logger *slog.Logger) (phoneLeg, error) {
+func dialExtension(ctx context.Context, service *endpoint.Endpoint, extension string, srtp bool, local netip.Addr, caller, pushHost string, push *yakpush.Client, settings *yakpush.Settings, logger *slog.Logger) (phoneLeg, error) {
 	if settings != nil && !settings.AllowsCalls() {
 		push = nil
 	}
@@ -459,7 +486,7 @@ func dialExtension(ctx context.Context, service *endpoint.Endpoint, local netip.
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		binding, ok := service.Lookup()
+		binding, ok := service.LookupExtension(extension)
 		if !ok {
 			if push == nil {
 				return nil, errUnregistered
@@ -473,14 +500,14 @@ func dialExtension(ctx context.Context, service *endpoint.Endpoint, local netip.
 		}
 		attempt, cancel := context.WithCancel(ctx)
 		if push != nil {
-			go cancelOnNewBinding(attempt, cancel, service, binding)
+			go cancelOnNewBinding(attempt, cancel, service, extension, binding)
 		}
-		phone, err := dialBinding(attempt, service, binding, local, caller)
+		phone, err := dialBinding(attempt, service, binding, local, caller, srtp)
 		cancel()
 		if err == nil || errors.Is(err, endpoint.ErrDeclined) || push == nil {
 			return phone, err
 		}
-		if current, active := service.Lookup(); active && current == binding {
+		if current, active := service.LookupExtension(extension); active && current == binding {
 			return nil, err
 		}
 		// A sleeping handset may register on a new transport address after
@@ -497,7 +524,7 @@ func pushURI(sender, host string) string {
 	return "sip:" + sender + "@" + host
 }
 
-func cancelOnNewBinding(ctx context.Context, cancel context.CancelFunc, service *endpoint.Endpoint, previous endpoint.Binding) {
+func cancelOnNewBinding(ctx context.Context, cancel context.CancelFunc, service *endpoint.Endpoint, extension string, previous endpoint.Binding) {
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 	for {
@@ -505,7 +532,7 @@ func cancelOnNewBinding(ctx context.Context, cancel context.CancelFunc, service 
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			current, ok := service.Lookup()
+			current, ok := service.LookupExtension(extension)
 			if !ok || current != previous {
 				cancel()
 				return
@@ -514,9 +541,9 @@ func cancelOnNewBinding(ctx context.Context, cancel context.CancelFunc, service 
 	}
 }
 
-func dialBinding(ctx context.Context, service *endpoint.Endpoint, binding endpoint.Binding, local netip.Addr, caller string) (phoneLeg, error) {
+func dialBinding(ctx context.Context, service *endpoint.Endpoint, binding endpoint.Binding, local netip.Addr, caller string, srtp bool) (phoneLeg, error) {
 	openMedia := media.Open
-	if service.Secure() {
+	if srtp {
 		openMedia = media.OpenSecure
 	}
 	rtpSession, err := openMedia(local, binding.IP)
@@ -528,7 +555,7 @@ func dialBinding(ctx context.Context, service *endpoint.Endpoint, binding endpoi
 		_ = rtpSession.Close()
 		return nil, err
 	}
-	phone := &sipPhone{Session: rtpSession, dialog: dialog}
+	phone := &sipPhone{handsetAudio: handsetAudio{rtpSession}, dialog: dialog}
 	if err := rtpSession.Accept(dialog.SDP); err != nil {
 		_ = phone.Close()
 		return nil, err
@@ -538,7 +565,7 @@ func dialBinding(ctx context.Context, service *endpoint.Endpoint, binding endpoi
 
 func (p *sipPhone) Done() <-chan struct{} { return p.dialog.Done() }
 
-func (p *sipPhone) ReadPCM(ctx context.Context) ([]int16, error) {
+func (p handsetAudio) ReadPCM(ctx context.Context) ([]int16, error) {
 	ctx, cancel := context.WithTimeout(ctx, handsetRTPIdleTimeout)
 	defer cancel()
 	return p.Session.ReadPCM(ctx)

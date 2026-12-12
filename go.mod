@@ -20,6 +20,7 @@ require (
 	golang.org/x/text v0.41.0
 	howett.net/plist v1.0.1
 	modernc.org/sqlite v1.38.2
+	software.sslmate.com/src/go-pkcs12 v0.7.3
 )
 
 require (

@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,77 +27,227 @@ type TLSConfig struct {
 	KeyFile      string
 	ClientCAFile string
 	ServerName   string
+	// An uploaded keypair and uploaded client roots independently override
+	// their file counterparts. Never mix one half of a keypair with a file.
+	ServerCertPEM string `json:"-"`
+	ServerKeyPEM  string `json:"-"`
+	ClientCAPEM   string `json:"-"`
+	// Mutual TLS is required unless the administrator explicitly opts out.
+	DisableClientAuth bool
 }
 
 const tlsHandshakeTimeout = 10 * time.Second
 
 var errNoRegisteredTLSFlow = errors.New("handset has no authenticated SIP TLS connection")
 
-func (cfg TLSConfig) serverConfig() (*tls.Config, error) {
-	if cfg.CertFile == "" || cfg.KeyFile == "" || cfg.ClientCAFile == "" {
-		return nil, errors.New("SIP TLS requires a server certificate, server key, and client CA file")
-	}
-	if cfg.ServerName != "" && !validSIPServerName(cfg.ServerName) {
-		return nil, errors.New("SIP TLS server name must be a DNS hostname or an IPv4 address")
-	}
-	loadCertificate := func() (*tls.Certificate, error) {
-		pair, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
-		if err != nil {
-			return nil, fmt.Errorf("load SIP TLS server keypair: %w", err)
-		}
-		if cfg.ServerName != "" {
-			if pair.Leaf == nil {
-				pair.Leaf, err = x509.ParseCertificate(pair.Certificate[0])
-				if err != nil {
-					return nil, fmt.Errorf("parse SIP TLS server certificate: %w", err)
-				}
-			}
-			if err := pair.Leaf.VerifyHostname(cfg.ServerName); err != nil {
-				return nil, fmt.Errorf("SIP TLS server certificate does not cover the configured hostname: %w", err)
-			}
-		}
-		return &pair, nil
-	}
-	if _, err := loadCertificate(); err != nil {
-		return nil, err
-	}
-	roots, err := readClientRoots(cfg.ClientCAFile)
-	if err != nil {
-		return nil, err
-	}
-	return &tls.Config{
-		MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots,
-		SessionTicketsDisabled: true,
-		// Read both files for each new handshake so certificate renewals take
-		// effect without interrupting currently registered handsets.
-		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return loadCertificate() },
-	}, nil
+// Validate preflights the listener credentials without binding a listener.
+func (cfg TLSConfig) Validate() error {
+	_, err := cfg.serverConfig()
+	return err
 }
 
-func readClientRoots(path string) (*x509.CertPool, error) {
-	contents, err := os.ReadFile(path)
+// Certificates returns the effective public certificates for inspection.
+// Check configured client roots even when client authentication is disabled.
+func (cfg TLSConfig) Certificates() (server *x509.Certificate, clientCAs []*x509.Certificate, err error) {
+	server, err = cfg.ServerCertificate()
 	if err != nil {
-		return nil, fmt.Errorf("read SIP TLS client CA file: %w", err)
+		return nil, nil, err
 	}
-	roots := x509.NewCertPool()
-	count := 0
-	for len(bytes.TrimSpace(contents)) > 0 {
-		block, rest := pem.Decode(contents)
-		if block == nil || block.Type != "CERTIFICATE" {
-			return nil, errors.New("SIP TLS client CA file must contain PEM CA certificates")
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil || !cert.IsCA || cert.KeyUsage != 0 && cert.KeyUsage&x509.KeyUsageCertSign == 0 {
-			return nil, errors.New("SIP TLS client CA file contains an invalid CA certificate")
-		}
-		roots.AddCert(cert)
-		contents = rest
-		count++
+	clientCAs, err = cfg.ClientRoots()
+	if err != nil {
+		return nil, nil, err
 	}
-	if count == 0 {
-		return nil, errors.New("SIP TLS client CA file contains no certificates")
+	return server, clientCAs, nil
+}
+
+// ServerCertificate validates the server keypair and returns just its public leaf.
+func (cfg TLSConfig) ServerCertificate() (*x509.Certificate, error) {
+	pair, err := cfg.serverCertificate()
+	if err != nil {
+		return nil, err
+	}
+	return pair.Leaf, nil
+}
+
+func (cfg TLSConfig) serverConfig() (*tls.Config, error) {
+	if cfg.DisableClientAuth {
+		// A stale, unused CA should not prevent server-only TLS.
+		cfg.ClientCAFile, cfg.ClientCAPEM = "", ""
+	}
+	_, clientCAs, err := cfg.Certificates()
+	if err != nil {
+		return nil, err
+	}
+	config := &tls.Config{
+		MinVersion:             tls.VersionTLS12,
+		SessionTicketsDisabled: true,
+		// Re-read mounted keypairs on new handshakes to pick up renewals.
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return cfg.serverCertificate() },
+	}
+	if !cfg.DisableClientAuth {
+		// In TLS 1.2 the handset certificate is visible on the wire. In
+		// TLS 1.3 the peer still sees the list in CertificateRequest before
+		// authenticating. Keep the private trust pool out of ClientCAs.
+		config.MinVersion = tls.VersionTLS13
+		roots := x509.NewCertPool()
+		for _, ca := range clientCAs {
+			roots.AddCert(ca)
+		}
+		// The TLS stack requires proof of possession. VerifyConnection
+		// independently validates the chain against only our handset CAs.
+		config.ClientAuth = tls.RequireAnyClientCert
+		config.VerifyConnection = func(state tls.ConnectionState) error {
+			return verifyHandset(state.PeerCertificates, roots)
+		}
+	}
+	return config, nil
+}
+
+func verifyHandset(chain []*x509.Certificate, roots *x509.CertPool) error {
+	if len(chain) == 0 || roots == nil {
+		return errors.New("missing client certificate or trust roots")
+	}
+	leaf := chain[0]
+	if leaf.IsCA || (leaf.KeyUsage != 0 && leaf.KeyUsage&x509.KeyUsageDigitalSignature == 0) {
+		return errors.New("invalid client certificate usage")
+	}
+	intermediates := x509.NewCertPool()
+	for _, cert := range chain[1:] {
+		intermediates.AddCert(cert)
+	}
+	_, err := leaf.Verify(x509.VerifyOptions{
+		Roots: roots, Intermediates: intermediates,
+		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	})
+	return err
+}
+
+func (cfg TLSConfig) serverCertificate() (*tls.Certificate, error) {
+	if cfg.ServerName != "" && !ValidSIPServerName(cfg.ServerName) {
+		return nil, errors.New("SIP TLS server name must be a DNS hostname or an IPv4 address")
+	}
+	certPEM, keyPEM := []byte(cfg.ServerCertPEM), []byte(cfg.ServerKeyPEM)
+	if cfg.ServerCertPEM == "" && cfg.ServerKeyPEM == "" {
+		if cfg.CertFile == "" || cfg.KeyFile == "" {
+			return nil, errors.New("SIP TLS requires a server certificate and server key")
+		}
+		var err error
+		if certPEM, err = os.ReadFile(cfg.CertFile); err != nil {
+			return nil, fmt.Errorf("read SIP TLS server certificate: %w", err)
+		}
+		if keyPEM, err = os.ReadFile(cfg.KeyFile); err != nil {
+			return nil, fmt.Errorf("read SIP TLS server key: %w", err)
+		}
+	}
+	chain, err := certificateBundle(certPEM)
+	if err != nil {
+		return nil, fmt.Errorf("SIP TLS server certificate: %w", err)
+	}
+	key, rest := nextPEM(keyPEM)
+	if key == nil || len(rest) != 0 || (key.Type != "PRIVATE KEY" && key.Type != "EC PRIVATE KEY" && key.Type != "RSA PRIVATE KEY") {
+		return nil, errors.New("SIP TLS requires a single unencrypted PEM private key")
+	}
+	// Do not serve a partial chain if the TLS decoder skips a PEM block.
+	pair, err := tls.X509KeyPair(bytes.TrimSpace(certPEM), bytes.TrimSpace(keyPEM))
+	if err != nil || len(pair.Certificate) != len(chain) {
+		return nil, errors.New("invalid or mismatched SIP TLS server keypair")
+	}
+	leaf := chain[0]
+	if leaf.IsCA || (leaf.KeyUsage != 0 && leaf.KeyUsage&x509.KeyUsageDigitalSignature == 0) {
+		return nil, errors.New("SIP TLS requires a non-CA signing certificate")
+	}
+	if err := verifyBundle(chain, cfg.ServerName, x509.ExtKeyUsageServerAuth); err != nil {
+		return nil, fmt.Errorf("invalid SIP TLS server certificate chain: %w", err)
+	}
+	pair.Leaf = leaf
+	return &pair, nil
+}
+
+// ClientRoots validates the handset trust anchors independently of the server.
+func (cfg TLSConfig) ClientRoots() ([]*x509.Certificate, error) {
+	contents := []byte(cfg.ClientCAPEM)
+	if cfg.ClientCAPEM == "" {
+		if cfg.ClientCAFile == "" {
+			if cfg.DisableClientAuth {
+				return nil, nil
+			}
+			return nil, errors.New("SIP mutual TLS requires a client CA")
+		}
+		var err error
+		contents, err = os.ReadFile(cfg.ClientCAFile)
+		if err != nil {
+			return nil, fmt.Errorf("read SIP TLS client CA file: %w", err)
+		}
+	}
+	roots, err := certificateBundle(contents)
+	if err != nil {
+		return nil, fmt.Errorf("SIP TLS client CA: %w", err)
+	}
+	for _, ca := range roots {
+		if !ca.IsCA || ca.KeyUsage != 0 && ca.KeyUsage&x509.KeyUsageCertSign == 0 {
+			return nil, errors.New("SIP TLS requires certificate-signing client CAs")
+		}
+		if err := verifyBundle([]*x509.Certificate{ca}, "", x509.ExtKeyUsageClientAuth); err != nil {
+			return nil, fmt.Errorf("invalid SIP TLS client CA: %w", err)
+		}
 	}
 	return roots, nil
+}
+
+// Check validity, DNS, usage and the chain as sent. The final supplied
+// certificate can be an intermediate when the handset already has its issuer.
+// This checks the uploaded chain, not the handset's independent trust store.
+func verifyBundle(chain []*x509.Certificate, name string, usage x509.ExtKeyUsage) error {
+	opts := x509.VerifyOptions{
+		Roots: x509.NewCertPool(), Intermediates: x509.NewCertPool(),
+		DNSName: name, KeyUsages: []x509.ExtKeyUsage{usage},
+	}
+	opts.Roots.AddCert(chain[len(chain)-1])
+	for i := 1; i < len(chain)-1; i++ {
+		opts.Intermediates.AddCert(chain[i])
+	}
+	verified, err := chain[0].Verify(opts)
+	if err != nil {
+		return err
+	}
+	for _, path := range verified {
+		if slices.EqualFunc(path, chain, (*x509.Certificate).Equal) {
+			return nil
+		}
+	}
+	return errors.New("unexpected or out-of-order certificates in chain")
+}
+
+// pem.Decode normally skips arbitrary text and broken blocks before a
+// well-formed block. Reject those and any unexpected headers instead.
+func nextPEM(data []byte) (*pem.Block, []byte) {
+	data = bytes.TrimSpace(data)
+	begin := []byte("-----BEGIN ")
+	block, rest := pem.Decode(data)
+	if block == nil || len(block.Headers) != 0 || !bytes.HasPrefix(data, begin) || bytes.Count(data[:len(data)-len(rest)], begin) != 1 {
+		return nil, nil
+	}
+	return block, bytes.TrimSpace(rest)
+}
+
+func certificateBundle(data []byte) ([]*x509.Certificate, error) {
+	var certs []*x509.Certificate
+	for len(data) > 0 {
+		block, rest := nextPEM(data)
+		if block == nil || block.Type != "CERTIFICATE" {
+			return nil, errors.New("expected only PEM certificates")
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, errors.New("invalid X.509 certificate")
+		}
+		certs = append(certs, cert)
+		data = rest
+	}
+	if len(certs) == 0 {
+		return nil, errors.New("missing PEM certificates")
+	}
+	return certs, nil
 }
 
 func registrationTLSFlow(tx sip.ServerTransaction) *tlsFlow {
@@ -188,7 +339,8 @@ func (c *tlsFlow) Write(buf []byte) (int, error) {
 	return c.Conn.Write(buf)
 }
 
-func validSIPServerName(name string) bool {
+// ValidSIPServerName checks SIP listener DNS names and IPv4 addresses.
+func ValidSIPServerName(name string) bool {
 	if addr, err := netip.ParseAddr(name); err == nil {
 		return addr.Is4() && !addr.IsUnspecified() && !addr.IsMulticast()
 	}

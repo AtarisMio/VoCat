@@ -22,9 +22,11 @@ const (
 )
 
 type nonce struct {
-	peer   netip.AddrPort
-	issued time.Time
-	count  int
+	extension string
+	method    sip.RequestMethod
+	peer      netip.AddrPort
+	issued    time.Time
+	count     int
 }
 
 func digestVerifier(cfg Config) (string, error) {
@@ -58,7 +60,8 @@ func (e *Endpoint) register(req *sip.Request, tx sip.ServerTransaction) {
 		e.respond(req, tx, 400, "Bad Request")
 		return
 	}
-	if req.To().Address.User != e.extension || req.From().Address.User != e.extension {
+	extension := req.To().Address.User
+	if req.From().Address.User != extension {
 		e.respond(req, tx, 403, "Forbidden")
 		return
 	}
@@ -75,9 +78,14 @@ func (e *Endpoint) register(req *sip.Request, tx sip.ServerTransaction) {
 	now := time.Now()
 	response := e.response(req, 200, "OK")
 	e.mu.Lock()
-	authenticated, stale := e.authenticateLocked(req, peer, now)
+	if _, exists := e.verifiers[extension]; !exists {
+		e.mu.Unlock()
+		e.respond(req, tx, 403, "Forbidden")
+		return
+	}
+	authenticated, stale := e.authenticateLocked(req, peer, extension, now)
 	if !authenticated {
-		challenge := e.challengeLocked(peer, now)
+		challenge := e.challengeLocked(peer, extension, req.Method, now)
 		challenge.Stale = stale
 		e.mu.Unlock()
 		res := e.response(req, 401, "Unauthorized")
@@ -86,7 +94,7 @@ func (e *Endpoint) register(req *sip.Request, tx sip.ServerTransaction) {
 		return
 	}
 
-	active := e.registrationLocked(now)
+	active := e.registrationLocked(extension, now)
 	callID, sequence := req.CallID().Value(), req.CSeq().SeqNo
 	if contact != nil && active != nil && active.callID == callID && active.cseq >= sequence {
 		e.mu.Unlock()
@@ -98,18 +106,24 @@ func (e *Endpoint) register(req *sip.Request, tx sip.ServerTransaction) {
 		// Return current contact without changing a registration query.
 	case interval == 0:
 		if active != nil && active.binding.peer == peer && active.binding.flow == flow {
-			active, e.binding = nil, nil
+			delete(e.bindings, extension)
+			active = nil
 		}
 	default:
+		user := contactUser(contact, extension)
+		binding := Binding{IP: peer.Addr(), extension: extension, peer: peer, user: user, flow: flow, registeredAt: now}
+		if active != nil && active.binding.peer == peer && active.binding.flow == flow && active.binding.user == user {
+			binding = active.binding
+		}
 		active = &registration{
-			binding: Binding{IP: peer.Addr(), peer: peer, user: contactUser(contact, e.extension), flow: flow},
+			binding: binding,
 			contact: contact.Clone(),
 			expiry:  now.Add(time.Duration(interval) * time.Second), callID: callID, cseq: sequence,
 		}
 		if flow != nil {
 			flow.registered.Store(true)
 		}
-		e.binding = active
+		e.bindings[extension] = active
 	}
 	if active != nil {
 		header := active.contact.Clone()
@@ -126,13 +140,13 @@ func validContactScheme(contact *sip.ContactHeader, secure bool) bool {
 		secure && strings.EqualFold(contact.Address.Scheme, "sips")
 }
 
-func (e *Endpoint) authenticateLocked(req *sip.Request, peer netip.AddrPort, now time.Time) (authorized, stale bool) {
+func (e *Endpoint) authenticateLocked(req *sip.Request, peer netip.AddrPort, extension string, now time.Time) (authorized, stale bool) {
 	header := req.GetHeader("Authorization")
 	if header == nil {
 		return false, false
 	}
 	cred, err := digest.ParseCredentials(header.Value())
-	if err != nil || cred.Username != e.extension || cred.Realm != realm ||
+	if err != nil || cred.Username != extension || cred.Realm != realm ||
 		cred.URI != req.Recipient.String() || cred.QOP != "auth" || cred.Cnonce == "" ||
 		(cred.Algorithm != "" && !strings.EqualFold(cred.Algorithm, "MD5")) {
 		return false, false
@@ -141,14 +155,14 @@ func (e *Endpoint) authenticateLocked(req *sip.Request, peer netip.AddrPort, now
 	if !ok || now.Sub(issued.issued) >= nonceLifetime {
 		return false, true
 	}
-	if peer != issued.peer || cred.Nc <= issued.count {
+	if issued.extension != extension || issued.method != req.Method || peer != issued.peer || cred.Nc <= issued.count {
 		return false, false
 	}
 	expected, err := digest.Digest(newChallenge(cred.Nonce), digest.Options{
-		Method:   string(sip.REGISTER),
+		Method:   string(req.Method),
 		URI:      cred.URI,
-		Username: e.extension,
-		A1:       e.ha1,
+		Username: extension,
+		A1:       e.verifiers[extension],
 		Cnonce:   cred.Cnonce,
 		Count:    cred.Nc,
 	})
@@ -160,7 +174,7 @@ func (e *Endpoint) authenticateLocked(req *sip.Request, peer netip.AddrPort, now
 	return true, false
 }
 
-func (e *Endpoint) challengeLocked(peer netip.AddrPort, now time.Time) *digest.Challenge {
+func (e *Endpoint) challengeLocked(peer netip.AddrPort, extension string, method sip.RequestMethod, now time.Time) *digest.Challenge {
 	var oldestKey string
 	var oldest time.Time
 	for key, issued := range e.auth {
@@ -178,7 +192,7 @@ func (e *Endpoint) challengeLocked(peer netip.AddrPort, now time.Time) *digest.C
 	var random [24]byte
 	rand.Read(random[:])
 	key := hex.EncodeToString(random[:])
-	e.auth[key] = nonce{peer: peer, issued: now}
+	e.auth[key] = nonce{peer: peer, extension: extension, method: method, issued: now}
 	return newChallenge(key)
 }
 

@@ -81,7 +81,7 @@ func TestIncomingCallAcrossSIPAndRTP(t *testing.T) {
 	if from := wireHeader(invite, "From"); !strings.Contains(from, "<sip:+4312345@") {
 		t.Fatalf("carrier caller ID is missing from INVITE: %s", from)
 	}
-	if got := bridge.call("incoming-1").State; got != "ringing" {
+	if got := bridge.call(bridge.deviceID, "incoming-1").State; got != "ringing" {
 		t.Fatalf("carrier was answered before handset response, state=%s", got)
 	}
 	_, offer, _ := strings.Cut(invite, "\r\n\r\n")
@@ -149,7 +149,7 @@ func TestIncomingCallAcrossSIPAndRTP(t *testing.T) {
 	requireWirePrefix(t, string(readWireUDP(t, phone)), "SIP/2.0 200 ")
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
-	for bridge.call("incoming-1").State != "ended" {
+	for bridge.call(bridge.deviceID, "incoming-1").State != "ended" {
 		select {
 		case <-ctx.Done():
 			t.Fatal("handset BYE did not hang up the carrier call")

@@ -19,6 +19,14 @@ vc.jar
 .env
 .env.*
 !.env.example
+*.p12
+*.pfx
+*.key
+*.key.pem
+*privkey*.pem
+*.keychain-db
+*.sqlite-shm
+*.sqlite-wal
 
 # ---- Frontend build products ----
 web/dist/

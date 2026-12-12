@@ -32,6 +32,7 @@ type negotiation struct {
 	receiveALaw  bool
 	receiveMuLaw bool
 	remoteKey    sdesKey
+	cryptoTag    string
 }
 
 func (config negotiation) accepts(payload byte) bool {
@@ -40,10 +41,10 @@ func (config negotiation) accepts(payload byte) bool {
 
 // Session is one UDP RTP stream between VoCat and a registered SIP peer.
 type Session struct {
-	conn     *net.UDPConn
-	peer     netip.Addr
-	offer    []byte
-	localKey *sdesKey
+	conn      *net.UDPConn
+	peer      netip.Addr
+	sessionID uint64
+	localKey  *sdesKey
 
 	mu      sync.RWMutex
 	config  negotiation
@@ -96,7 +97,7 @@ func open(local netip.Addr, peer netip.Addr, key *sdesKey) (*Session, error) {
 	session := &Session{
 		conn:      conn,
 		peer:      peer,
-		offer:     makeOffer(local, conn.LocalAddr().(*net.UDPAddr).Port, binary.BigEndian.Uint64(seed[10:])>>1, key),
+		sessionID: binary.BigEndian.Uint64(seed[10:]) >> 1,
 		localKey:  key,
 		sequence:  binary.BigEndian.Uint16(seed[:2]),
 		timestamp: binary.BigEndian.Uint32(seed[2:6]),
@@ -141,15 +142,33 @@ func isUnicastIPv4(addr netip.Addr) bool {
 
 // Offer returns the SDP offer for this session.
 func (session *Session) Offer() []byte {
-	return append([]byte(nil), session.offer...)
+	return session.description("1", payloadALaw, payloadMuLaw)
 }
 
 // Accept validates the answer and pins RTP to the negotiated peer endpoint.
 func (session *Session) Accept(answer []byte) error {
-	config, err := parseAnswer(answer, session.peer, session.localKey != nil)
+	config, err := parseSDP(answer, session.peer, session.localKey != nil, remoteAnswer)
 	if err != nil {
 		return err
 	}
+	return session.configure(config)
+}
+
+// Answer validates a handset offer and selects one bidirectional G.711 codec.
+// A secure session only accepts SDES-SRTP. Its answer carries a fresh media
+// key and must be sent on the authenticated TLS flow.
+func (session *Session) Answer(offer []byte) ([]byte, error) {
+	config, err := parseSDP(offer, session.peer, session.localKey != nil, remoteOffer)
+	if err != nil {
+		return nil, err
+	}
+	if err := session.configure(config); err != nil {
+		return nil, err
+	}
+	return session.description(config.cryptoTag, config.sendPayload), nil
+}
+
+func (session *Session) configure(config negotiation) error {
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	select {
@@ -165,7 +184,7 @@ func (session *Session) Accept(answer []byte) error {
 	}
 	if session.localKey != nil {
 		if *session.localKey == config.remoteKey {
-			return errors.New("SIP answer reused the offer's SRTP key")
+			return errors.New("SIP peer reused the local SRTP key")
 		}
 		const profile = srtp.ProtectionProfileAes128CmHmacSha1_80
 		out, err := srtp.CreateContext(session.localKey[:16], session.localKey[16:], profile)

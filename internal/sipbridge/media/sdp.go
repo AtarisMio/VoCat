@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -13,28 +14,43 @@ const sdesSuite = "AES_CM_128_HMAC_SHA1_80"
 
 type sdesKey [30]byte
 
-func makeOffer(local netip.Addr, port int, sessionID uint64, key *sdesKey) []byte {
+type descriptionRole int
+
+const (
+	remoteAnswer descriptionRole = iota
+	remoteOffer
+)
+
+func (session *Session) description(cryptoTag string, payloads ...byte) []byte {
+	local := session.conn.LocalAddr().(*net.UDPAddr).AddrPort()
 	profile := "RTP/AVP"
-	if key != nil {
+	if session.localKey != nil {
 		profile = "RTP/SAVP"
 	}
-	offer := fmt.Appendf(nil, "v=0\r\n"+
+	sdp := fmt.Appendf(nil, "v=0\r\n"+
 		"o=- %d %d IN IP4 %s\r\n"+
 		"s=VoCat\r\n"+
 		"c=IN IP4 %s\r\n"+
 		"t=0 0\r\n"+
-		"m=audio %d %s 8 0\r\n"+
-		"a=rtpmap:8 PCMA/%d\r\n"+
-		"a=rtpmap:0 PCMU/%d\r\n"+
-		"a=ptime:%d\r\n"+
-		"a=sendrecv\r\n", sessionID, sessionID, local, local, port, profile, clockRate, clockRate, packetTimeMS)
-	if key != nil {
-		offer = fmt.Appendf(offer, "a=crypto:1 %s inline:%s\r\n", sdesSuite, base64.StdEncoding.EncodeToString(key[:]))
+		"m=audio %d %s", session.sessionID, session.sessionID, local.Addr(), local.Addr(), local.Port(), profile)
+	for _, code := range payloads {
+		sdp = fmt.Appendf(sdp, " %d", code)
 	}
-	return offer
+	for _, code := range payloads {
+		name := "PCMA"
+		if code == payloadMuLaw {
+			name = "PCMU"
+		}
+		sdp = fmt.Appendf(sdp, "\r\na=rtpmap:%d %s/%d", code, name, clockRate)
+	}
+	sdp = fmt.Appendf(sdp, "\r\na=ptime:%d\r\na=sendrecv\r\n", packetTimeMS)
+	if key := session.localKey; key != nil {
+		sdp = fmt.Appendf(sdp, "a=crypto:%s %s inline:%s\r\n", cryptoTag, sdesSuite, base64.StdEncoding.EncodeToString(key[:]))
+	}
+	return sdp
 }
 
-func parseAnswer(answer []byte, peer netip.Addr, secure bool) (negotiation, error) {
+func parseSDP(body []byte, peer netip.Addr, secure bool, role descriptionRole) (negotiation, error) {
 	type section struct {
 		connection string
 		direction  string
@@ -42,11 +58,11 @@ func parseAnswer(answer []byte, peer netip.Addr, secure bool) (negotiation, erro
 	var session, audio section
 	current := &session
 	var media []string
-	var remoteKey sdesKey
-	var cryptoSeen bool
+	var config negotiation
+	cryptoTags := make(map[uint64]bool)
 	payloadMappings := make(map[string]string)
 
-	for rawLine := range strings.SplitSeq(string(answer), "\n") {
+	for rawLine := range strings.SplitSeq(string(body), "\n") {
 		line := strings.TrimSpace(rawLine)
 		kind, value, ok := strings.Cut(line, "=")
 		if !ok {
@@ -54,45 +70,39 @@ func parseAnswer(answer []byte, peer netip.Addr, secure bool) (negotiation, erro
 		}
 		switch kind {
 		case "m":
-			current = nil
 			fields := strings.Fields(value)
-			if len(fields) > 0 && fields[0] == "audio" {
-				if media != nil {
-					return negotiation{}, errors.New("SIP answer has more than one audio stream")
-				}
-				media = fields
-				current = &audio
+			if media != nil || len(fields) < 4 || fields[0] != "audio" {
+				return negotiation{}, errors.New("SIP requires exactly one audio stream")
 			}
+			media, current = fields, &audio
 		case "c":
-			if current != nil {
-				current.connection = value
+			if current.connection != "" {
+				return negotiation{}, errors.New("SIP SDP contains multiple connection addresses")
 			}
+			current.connection = value
 		case "a":
-			if current == nil {
-				continue
-			}
-			if crypto, ok := strings.CutPrefix(value, "crypto:"); ok && secure && current == &audio {
-				if cryptoSeen {
-					return negotiation{}, errors.New("SIP answer selects more than one SRTP key")
+			if crypto, ok := strings.CutPrefix(value, "crypto:"); ok {
+				if !secure || current != &audio {
+					return negotiation{}, errors.New("unexpected SIP SRTP key")
 				}
-				var err error
-				remoteKey, err = parseSDESKey(crypto)
-				if err != nil {
+				if err := config.selectSDES(crypto, cryptoTags, role); err != nil {
 					return negotiation{}, err
 				}
-				cryptoSeen = true
 			}
 			switch value {
 			case "sendrecv", "sendonly", "recvonly", "inactive":
+				if current.direction != "" && current.direction != value {
+					return negotiation{}, errors.New("SIP SDP contains conflicting audio directions")
+				}
 				current.direction = value
 			default:
 				if mapping, ok := strings.CutPrefix(value, "rtpmap:"); ok && current == &audio {
 					fields := strings.Fields(mapping)
 					if len(fields) != 2 {
-						return negotiation{}, errors.New("SIP answer contains an invalid RTP payload mapping")
+						return negotiation{}, errors.New("SIP SDP contains an invalid RTP payload mapping")
 					}
 					if previous, exists := payloadMappings[fields[0]]; exists && !strings.EqualFold(previous, fields[1]) {
-						return negotiation{}, errors.New("SIP answer contains conflicting RTP payload mappings")
+						return negotiation{}, errors.New("SIP SDP contains conflicting RTP payload mappings")
 					}
 					payloadMappings[fields[0]] = fields[1]
 				}
@@ -101,35 +111,35 @@ func parseAnswer(answer []byte, peer netip.Addr, secure bool) (negotiation, erro
 	}
 
 	if secure {
-		if len(media) < 4 || !strings.EqualFold(media[2], "RTP/SAVP") || !cryptoSeen {
-			return negotiation{}, errors.New("SIP answer did not negotiate required SDES-SRTP")
+		if media == nil || !strings.EqualFold(media[2], "RTP/SAVP") || config.cryptoTag == "" {
+			return negotiation{}, errors.New("SIP SDP did not negotiate required SDES-SRTP")
 		}
-	} else if len(media) < 4 || !strings.EqualFold(media[2], "RTP/AVP") {
-		return negotiation{}, errors.New("SIP answer has no RTP/AVP audio stream")
+	} else if media == nil || !strings.EqualFold(media[2], "RTP/AVP") {
+		return negotiation{}, errors.New("SIP SDP has no RTP/AVP audio stream")
 	}
 	port, err := strconv.ParseUint(media[1], 10, 16)
 	if err != nil || port == 0 {
-		return negotiation{}, errors.New("SIP answer rejected the audio port")
+		return negotiation{}, errors.New("SIP SDP has no usable audio port")
 	}
 	if audio.direction == "" {
 		audio.direction = session.direction
 	}
 	if audio.direction != "" && audio.direction != "sendrecv" {
-		return negotiation{}, errors.New("SIP answer does not allow bidirectional audio")
+		return negotiation{}, errors.New("SIP SDP does not allow bidirectional audio")
 	}
 	if audio.connection == "" {
 		audio.connection = session.connection
 	}
 	connection := strings.Fields(audio.connection)
 	if len(connection) != 3 || connection[0] != "IN" || connection[1] != "IP4" {
-		return negotiation{}, errors.New("SIP answer has no IPv4 audio address")
+		return negotiation{}, errors.New("SIP SDP has no IPv4 audio address")
 	}
 	address, err := netip.ParseAddr(connection[2])
 	if err != nil || address != peer {
-		return negotiation{}, errors.New("SIP answer audio address differs from the registered peer")
+		return negotiation{}, errors.New("SIP audio address differs from the registered peer")
 	}
 
-	config := negotiation{remote: netip.AddrPortFrom(address, uint16(port)), remoteKey: remoteKey}
+	config.remote = netip.AddrPortFrom(address, uint16(port))
 	for _, payload := range media[3:] {
 		var code byte
 		var name string
@@ -155,25 +165,42 @@ func parseAnswer(answer []byte, peer netip.Addr, secure bool) (negotiation, erro
 		} else {
 			config.receiveMuLaw = true
 		}
+		if role == remoteOffer {
+			break
+		}
 	}
 	if !config.receiveALaw && !config.receiveMuLaw {
-		return negotiation{}, errors.New("SIP answer contains no supported G.711 payload")
+		return negotiation{}, errors.New("SIP SDP contains no supported G.711 payload")
 	}
 	return config, nil
 }
 
-func parseSDESKey(value string) (sdesKey, error) {
-	var key sdesKey
+// An offer may propose several suites. Select only a supported, unmodified
+// inline key and echo its tag. Our own offer has exactly one choice, tag 1.
+func (config *negotiation) selectSDES(value string, seen map[uint64]bool, role descriptionRole) error {
 	fields := strings.Fields(value)
-	if len(fields) != 3 || fields[0] != "1" || fields[1] != sdesSuite {
-		return key, errors.New("SIP answer rejected the offered SRTP encryption profile")
+	if len(fields) < 3 || len(fields[0]) > 9 {
+		return errors.New("invalid SIP SDES proposal")
 	}
+	tag, err := strconv.ParseUint(fields[0], 10, 32)
+	if err != nil || tag == 0 || seen[tag] {
+		return errors.New("invalid or duplicate SIP SDES tag")
+	}
+	seen[tag] = true
+	if role == remoteAnswer && (fields[0] != "1" || fields[1] != sdesSuite || len(fields) != 3) {
+		return errors.New("SIP answer rejected the offered SRTP encryption profile")
+	}
+	if fields[1] != sdesSuite || len(fields) != 3 || config.cryptoTag != "" {
+		return nil
+	}
+	var key sdesKey
 	encoded, ok := strings.CutPrefix(fields[2], "inline:")
 	if !ok || len(encoded) != base64.StdEncoding.EncodedLen(len(key)) {
-		return key, errors.New("SIP answer contains an invalid SRTP key")
+		return errors.New("SIP SDP contains an invalid SRTP key")
 	}
 	if n, err := base64.StdEncoding.Strict().Decode(key[:], []byte(encoded)); err != nil || n != len(key) || key == (sdesKey{}) {
-		return sdesKey{}, errors.New("SIP answer contains an invalid SRTP key")
+		return errors.New("SIP SDP contains an invalid SRTP key")
 	}
-	return key, nil
+	config.cryptoTag, config.remoteKey = fields[0], key
+	return nil
 }

@@ -81,7 +81,7 @@ func TestCallerCancelsBeforeHandsetAnswers(t *testing.T) {
 	ringCanceled := make(chan struct{})
 	bridge := &Bridge{
 		deviceID: "ec20", ims: carrier, logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		dial: func(ctx context.Context, _ string) (phoneLeg, error) {
+		dial: func(ctx context.Context, _ string, _ string) (phoneLeg, error) {
 			close(phoneRinging)
 			<-ctx.Done()
 			close(ringCanceled)
@@ -93,7 +93,7 @@ func TestCallerCancelsBeforeHandsetAnswers(t *testing.T) {
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
-		bridge.deliver(ctx, "incoming-1", "+4300")
+		bridge.deliver(ctx, bridge.deviceID, "1001", "incoming-1", "+4300")
 	}()
 	waitForTest(t, ctx, phoneRinging)
 	carrier.setState("ended")
@@ -108,11 +108,11 @@ func TestFailedPhoneDialDoesNotAnswerCarrier(t *testing.T) {
 	carrier := &testIMS{state: "ringing"}
 	bridge := &Bridge{
 		deviceID: "ec20", ims: carrier, logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		dial: func(context.Context, string) (phoneLeg, error) {
+		dial: func(context.Context, string, string) (phoneLeg, error) {
 			return nil, errors.New("unreachable")
 		},
 	}
-	bridge.deliver(context.Background(), "incoming-1", "+4300")
+	bridge.deliver(context.Background(), bridge.deviceID, "1001", "incoming-1", "+4300")
 	if carrier.answered != 0 || carrier.hungUp != 0 {
 		t.Fatal("unreachable Yak extension must leave the original ring alone")
 	}
@@ -176,7 +176,7 @@ func TestAnswerBridgesAudioBothWaysAndHangup(t *testing.T) {
 	carrier := &testIMS{state: "ringing", media: carrierPCM}
 	bridge := &Bridge{
 		deviceID: "ec20", ims: carrier, logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		dial: func(context.Context, string) (phoneLeg, error) {
+		dial: func(context.Context, string, string) (phoneLeg, error) {
 			return phone, nil
 		},
 	}
@@ -185,7 +185,7 @@ func TestAnswerBridgesAudioBothWaysAndHangup(t *testing.T) {
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
-		bridge.deliver(ctx, "incoming-1", "+4300")
+		bridge.deliver(ctx, bridge.deviceID, "1001", "incoming-1", "+4300")
 	}()
 
 	carrierPCM.incoming <- []int16{7654}
@@ -218,7 +218,7 @@ func TestCellularIncomingAnswersAfterYakAndReleasesTheCall(t *testing.T) {
 	ringing, answer := make(chan struct{}), make(chan struct{})
 	bridge := &Bridge{
 		ctx: ctx, deviceID: "ec20", logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		dial: func(ctx context.Context, caller string) (phoneLeg, error) {
+		dial: func(ctx context.Context, _ string, caller string) (phoneLeg, error) {
 			if caller != "+12025550123" {
 				return nil, errors.New("unexpected caller")
 			}

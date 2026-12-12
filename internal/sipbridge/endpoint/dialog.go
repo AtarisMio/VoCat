@@ -33,6 +33,7 @@ type Dialog struct {
 	close    sync.Once
 	end      sync.Once
 	endErr   error
+	incoming *incomingDialog
 }
 
 // Done closes when the handset or the bridge ends the dialog.
@@ -48,6 +49,9 @@ func (d *Dialog) finish() {
 		}
 		d.endpoint.mu.Unlock()
 		close(d.done)
+		if d.incoming != nil {
+			d.incoming.cancel()
+		}
 	})
 }
 
@@ -81,8 +85,7 @@ func (d *Dialog) Hangup(ctx context.Context) error {
 
 // Dial invites the currently registered handset and waits for a SIP answer.
 func (e *Endpoint) Dial(ctx context.Context, binding Binding, caller string, offer []byte) (*Dialog, error) {
-	active, ok := e.Lookup()
-	if !ok || active != binding {
+	if !e.current(binding) {
 		return nil, errors.New("handset registration has changed or expired")
 	}
 	if len(offer) == 0 {
@@ -97,8 +100,8 @@ func (e *Endpoint) Dial(ctx context.Context, binding Binding, caller string, off
 	from := &sip.FromHeader{Address: e.localURI(caller)}
 	from.Params.Add("tag", sip.GenerateTagN(24))
 	req.AppendHeader(from)
-	req.AppendHeader(&sip.ToHeader{Address: e.localURI(e.extension)})
-	contact := &sip.ContactHeader{Address: e.localURI(e.extension)}
+	req.AppendHeader(&sip.ToHeader{Address: e.localURI(binding.extension)})
+	contact := &sip.ContactHeader{Address: e.localURI(binding.extension)}
 	contact.Address.Port = int(e.address.Port())
 	if e.Secure() {
 		contact.Address.Scheme = "sips"
@@ -295,6 +298,12 @@ func (e *Endpoint) receiveBye(req *sip.Request, tx sip.ServerTransaction) {
 	e.mu.Lock()
 	dialog := e.dialogs[id]
 	e.mu.Unlock()
+	if dialog == nil || dialog.incoming != nil {
+		dialog = e.handsetDialog(req, tx)
+		if dialog != nil && req.CSeq().SeqNo <= dialog.incoming.sequence {
+			dialog = nil
+		}
+	}
 	if dialog == nil || dialog.binding.peer != peer || dialog.binding.flow != registrationTLSFlow(tx) {
 		e.respond(req, tx, 481, "Call/Transaction Does Not Exist")
 		return
