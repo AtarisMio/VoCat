@@ -8,6 +8,8 @@ export function canUsePhoneAudio() {
 
 export interface PhoneAudio {
   connect(path: string, onConnection: (state: "connected" | "lost") => void): void;
+  disconnect(): void;
+  setActive(active: boolean): void;
   mute(muted: boolean): void;
   close(): void;
 }
@@ -46,10 +48,18 @@ export async function createPhoneAudio(): Promise<PhoneAudio> {
   let stream: MediaStream | undefined;
   let socket: WebSocket | null = null;
   let playbackAt = 0;
+  let active = false;
+  let muted = false;
+  const silence = new ArrayBuffer(320);
 
   try {
     // Request audio while the call button's user gesture is still active.
     stream = await capturePhoneMicrophone();
+    const input = stream;
+    const updateTracks = () => {
+      for (const track of input.getAudioTracks()) track.enabled = active && !muted;
+    };
+    updateTracks();
     await resume;
     await audio.audioWorklet.addModule("/phone-microphone.js");
     const microphone = audio.createMediaStreamSource(stream);
@@ -59,10 +69,17 @@ export async function createPhoneAudio(): Promise<PhoneAudio> {
     microphone.connect(encoder).connect(quiet).connect(audio.destination);
     encoder.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
       if (socket?.readyState === WebSocket.OPEN && socket.bufferedAmount < 320 * 12) {
-        socket.send(event.data);
+        // Keep the PCM cadence during early media without exposing the microphone.
+        socket.send(active && !muted ? event.data : silence);
       }
     };
-    const input = stream;
+    function disconnect() {
+      active = false;
+      updateTracks();
+      const current = socket;
+      socket = null;
+      current?.close();
+    }
     return {
       connect(path, onConnection) {
         socket?.close();
@@ -72,8 +89,18 @@ export async function createPhoneAudio(): Promise<PhoneAudio> {
         socket = channel;
         channel.binaryType = "arraybuffer";
         channel.onopen = () => { if (socket === channel) onConnection("connected"); };
-        channel.onclose = () => { if (socket === channel) onConnection("lost"); };
+        const deadline = window.setTimeout(() => {
+          if (socket === channel && channel.readyState === WebSocket.CONNECTING) channel.close();
+        }, 4000);
+        channel.onclose = () => {
+          window.clearTimeout(deadline);
+          if (socket === channel) {
+            disconnect();
+            onConnection("lost");
+          }
+        };
         channel.onmessage = (event: MessageEvent<ArrayBuffer>) => {
+          if (socket !== channel) return;
           const data = event.data;
           if (!(data instanceof ArrayBuffer) || data.byteLength % 2 || !data.byteLength) return;
           const now = audio.currentTime;
@@ -91,13 +118,18 @@ export async function createPhoneAudio(): Promise<PhoneAudio> {
           playbackAt += buffer.duration;
         };
       },
-      mute(muted) {
-        for (const track of input.getAudioTracks()) track.enabled = !muted;
+      disconnect,
+      setActive(value) {
+        if (active === value) return;
+        active = value;
+        updateTracks();
+      },
+      mute(value) {
+        muted = value;
+        updateTracks();
       },
       close() {
-        const current = socket;
-        socket = null;
-        current?.close();
+        disconnect();
         microphone.disconnect();
         encoder.port.onmessage = null;
         encoder.disconnect();

@@ -5,6 +5,7 @@ import { useI18n } from "../../lib/i18n";
 import { Button } from "../ui/Button";
 import { Textarea } from "../ui/Input";
 import { Switch } from "../ui/Switch";
+import { sipAccounts, type SIPSettings } from "./sipAccounts";
 import { CardDecor, CardIcon, CardTitle } from "./Cards";
 
 type YakPushStatus = {
@@ -60,7 +61,12 @@ const testErrors = new Map([
   ["yak_test_timeout", "测试电话无人接听。请检查 YakPhone，再试一次。"],
 ]);
 
-export function YakPushCard() {
+export function YakPushCard({ sipSettings }: { sipSettings: SIPSettings | null }) {
+  const [selected, setSelected] = useState("");
+  const accounts = sipAccounts(sipSettings);
+  const targets = accounts.filter(row => row.enabled);
+  const extension = targets.find(row => row.extension === selected)?.extension ?? targets[0]?.extension;
+  const noTarget = sipSettings?.configured && (!sipSettings.enabled || targets.length === 0);
   const { t } = useI18n();
   const secure = window.location.protocol === "https:";
   const [status, setStatus] = useState<YakPushStatus | null>(null);
@@ -157,13 +163,13 @@ export function YakPushCard() {
   }
 
   async function runTest(kind: TestKind) {
-    if (testsDisabled || !(kind === "message" ? status?.smsEnabled : status?.callsEnabled)) return;
+    if (testsDisabled || (kind === "message" ? !status?.smsEnabled : !status?.callsEnabled || noTarget)) return;
     setTesting(kind);
     setTestResult(null);
     try {
       const result = await api<{ kind: TestKind; success: boolean }>(`${endpoint}/test`, {
         method: "POST",
-        body: { kind },
+        body: kind === "call" && accounts.length > 1 ? { kind, extension } : { kind },
       });
       const success = result.kind === kind && result.success === true;
       setTestResult({ message: success ? testLabels[kind].success : testLabels[kind].failure, success });
@@ -230,6 +236,7 @@ export function YakPushCard() {
                 <span>{t("短信提醒")}</span>
               </div>
             </div>
+            <p className="text-xs text-gray-500 dark:text-gray-400">{t("开启短信提醒后，所有启用分机的短信都会推送到这台 YakPhone，并标明来源。")}</p>
             {saveError ? <p role="alert" className="text-sm text-red-700 dark:text-red-300">{t(saveError)}</p> : null}
             <Button type="submit" variant="primary" loading={saving} disabled={disabled || !hasConfiguration}>{t("保存 YakPhone 推送配置")}</Button>
             <div className="space-y-2 border-t border-gray-200 pt-4 dark:border-white/10">
@@ -237,7 +244,17 @@ export function YakPushCard() {
               <div className="flex flex-wrap gap-2">
                 <Button type="button" disabled={testsDisabled || !status.smsEnabled} loading={testing === "message"}
                   onClick={() => void runTest("message")}>{t(testLabels.message.button)}</Button>
-                <Button type="button" disabled={testsDisabled || !status.callsEnabled} loading={testing === "call"}
+                {accounts.length > 1 && targets.length > 0 && (
+                  <label className="flex min-w-0 items-center gap-2">
+                    <span className="shrink-0">{t("测试来电分机")}</span>
+                    <select className="h-8 min-w-0 rounded-lg border border-[#dcdfe6] bg-white px-2 dark:border-white/15 dark:bg-gray-900"
+                      value={extension} disabled={testsDisabled || noTarget || !status.callsEnabled}
+                      onChange={event => { setSelected(event.target.value); setTestResult(null); }}>
+                      {targets.map(row => <option key={row.extension} value={row.extension}>{row.extension} · {row.deviceId}</option>)}
+                    </select>
+                  </label>
+                )}
+                <Button type="button" disabled={testsDisabled || noTarget || !status.callsEnabled} loading={testing === "call"}
                   onClick={() => void runTest("call")}>{t(testLabels.call.button)}</Button>
               </div>
               {testing !== null && <p role="status" className="text-sm text-gray-600 dark:text-gray-300">{t(testLabels[testing].pending)}</p>}

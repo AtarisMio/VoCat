@@ -7,33 +7,11 @@ import { canUsePhoneAudio, createPhoneAudio, requestPhoneMicrophone, type PhoneA
 import { usePolling } from "../lib/usePolling";
 import type { DeviceListItem, DevicesResponse } from "../types";
 
-type Transport = "cellular" | "vowifi";
-type Call = {
-  id?: string;
-  index?: number;
-  direction?: string | number;
-  state: string | number;
-  mode?: number;
-  multiparty?: number;
-  number?: string;
-  mediaReady?: boolean;
-  reason?: string;
-};
-type CallFeed = { transport: Transport; browserAudioAvailable?: boolean; calls: Call[] | null };
+import { callKey, END_STATES, findCall, incomingCall, mediaPhase, normalize, voiceCalls, type BrowserCall, type CallFeed } from "../lib/phoneCalls";
+
 type CallResult = { callId?: string };
-type BrowserCall = {
-  deviceId: string;
-  transport: Transport;
-  number: string;
-  id: string;
-  startedAt: number;
-  incoming: boolean;
-  observed: boolean;
-  webAudio: boolean;
-};
 
 const KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"];
-const END_STATES = new Set(["ended", "failed"]);
 const CELLULAR_STATES: Record<number, string> = {
   0: "通话中", 1: "通话保留", 2: "正在拨号", 3: "对方振铃", 4: "来电", 5: "呼叫等待",
 };
@@ -41,53 +19,23 @@ const IMS_STATES: Record<string, string> = {
   active: "通话中", dialing: "正在拨号", ringing: "对方振铃", early_media: "正在接通",
 };
 
-function normalize(number: string) {
-  return number.replace(/[\s()-]/g, "");
-}
-
-function callKey(call: Call) {
-  return call.id || (call.index == null ? "" : String(call.index));
-}
-
-function voiceCalls(feed: CallFeed) {
-  return (feed.calls ?? []).filter((call) => (
-    feed.transport === "cellular" ? call.mode === 0 : !END_STATES.has(String(call.state))
-  ));
-}
-
-function findCall(feed: CallFeed, own: BrowserCall) {
-  if (feed.transport !== own.transport) return undefined;
-  if (own.id) {
-    const candidates = feed.transport === "cellular" ? voiceCalls(feed) : feed.calls ?? [];
-    return candidates.find((call) => callKey(call) === own.id);
-  }
-  if (own.transport === "cellular") {
-    const sameNumber = voiceCalls(feed).filter((call) => (
-      call.direction === 0 && (!call.number || normalize(call.number) === own.number)
-    ));
-    if (sameNumber.length === 1) return sameNumber[0];
-  }
-  return undefined;
-}
-
-function incomingCall(feed: CallFeed) {
-  const calls = voiceCalls(feed);
-  if (calls.length !== 1) return undefined;
-  const [call] = calls;
-  const ringing = feed.transport === "cellular"
-    ? call.direction === 1 && call.state === 4 && !call.multiparty
-    : call.direction === "incoming" && call.state === "ringing";
-  return ringing && callKey(call) ? call : undefined;
-}
-
 function pathFor(deviceId: string) {
   return `/devices/${encodeURIComponent(deviceId)}/calls`;
 }
 
-function endCall(own: BrowserCall, keepalive = false) {
-  return api(pathFor(own.deviceId) + "/hangup", {
-    method: "POST", body: { callId: own.id, transport: own.transport }, keepalive,
+async function endCall(own: BrowserCall, keepalive = false) {
+  let id = own.id;
+  if (own.transport === "cellular" && !id) {
+    // Never send an unscoped ATH for a dial which has not appeared in CLCC.
+    const current = await api<CallFeed>(pathFor(own.deviceId), { signal: AbortSignal.timeout(4000), keepalive });
+    const call = findCall(current, own);
+    if (!call) return false;
+    id = callKey(call);
+  }
+  await api(pathFor(own.deviceId) + "/hangup", {
+    method: "POST", body: { callId: id, transport: own.transport }, keepalive,
   });
+  return true;
 }
 
 export default function PhonePage() {
@@ -110,10 +58,12 @@ export default function PhonePage() {
   const owned = useRef<BrowserCall | null>(null);
   const audio = useRef<PhoneAudio | null>(null);
   const audioPath = useRef("");
+  const audioAttempts = useRef({ early: 0, active: 0 });
   const audioPossible = canUsePhoneAudio();
 
   const releaseAudio = useCallback(() => {
     audioPath.current = "";
+    audioAttempts.current = { early: 0, active: 0 };
     audio.current?.close();
     audio.current = null;
   }, []);
@@ -159,21 +109,24 @@ export default function PhonePage() {
     if (!id || selected.current !== id || callRequest.current) return;
     const request = new AbortController();
     callRequest.current = request;
+    const timer = window.setTimeout(() => request.abort(), 4000);
     try {
       const result = await api<CallFeed>(pathFor(id), { signal: request.signal });
-      if (alive.current && selected.current === id) {
+      if (alive.current && selected.current === id && callRequest.current === request) {
         setFeed(result);
         setFeedError("");
       }
     } catch (failure) {
-      if (!request.signal.aborted && alive.current && selected.current === id) {
-        setFeedError(apiMessage(failure));
+      if (alive.current && selected.current === id && callRequest.current === request) {
+        audio.current?.setActive(false);
+        setFeedError(request.signal.aborted ? t("读取通话状态超时，正在重试。") : apiMessage(failure));
         setFeed(null);
       }
     } finally {
+      window.clearTimeout(timer);
       if (callRequest.current === request) callRequest.current = null;
     }
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     void loadCalls(deviceId);
@@ -190,14 +143,26 @@ export default function PhonePage() {
     if (failure) setError(failure);
   }, [releaseAudio, remember]);
 
+  // Independent of polling responses. A disappearing modem can stop CLCC
+  // completely, including the empty list which normally ends a call.
+  const missingFeed = !feed;
+  useEffect(() => {
+    if (!own || (own.observed && !missingFeed)) return;
+    const delay = own.observed ? 5000 : Math.max(0, 12000 - (Date.now() - own.startedAt));
+    const timer = window.setTimeout(() => {
+      if (owned.current === own) finish("", missingFeed
+        ? t("设备通话状态不可用，网页音频已关闭，请确认设备是否仍在通话。")
+        : t("设备未建立通话，请检查 SIM 的语音服务和号码。"));
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [own, missingFeed, finish, t]);
+
   useEffect(() => {
     if (!feed || !own) return;
     const call = findCall(feed, own);
     if (!call) {
       if (feed.transport !== own.transport || own.observed) {
         finish(t("通话结束"));
-      } else if (Date.now() - own.startedAt >= 12000) {
-        finish("", t("设备未建立通话，请检查 SIM 的语音服务和号码。"));
       }
       return;
     }
@@ -206,14 +171,30 @@ export default function PhonePage() {
       return;
     }
     const id = callKey(call);
-    if (!own.observed || own.id !== id) remember({ ...own, id, observed: true });
-    const ready = own.transport === "cellular" ? call.state === 0 : call.state === "active" && call.mediaReady;
-    if (own.webAudio && ready && id && audio.current && !audioPath.current) {
-      const path = `/api${pathFor(own.deviceId)}/media?call_id=${encodeURIComponent(id)}`;
-      audioPath.current = path;
-      audio.current.connect(path, (state) => setAudioState(state));
+    if (!own.observed || own.id !== id) remember({ ...own, id, observed: true, number: own.number || call.number || "" });
+    if (!own.webAudio || !id || !audio.current || pending === "hangup") return;
+    const phase = mediaPhase(own, call);
+    const source = audio.current;
+    source.setActive(phase === "active");
+    if (!phase) {
+      if (audioPath.current) {
+        source.disconnect();
+        audioPath.current = "";
+        setAudioState("waiting");
+      }
+      return;
     }
-  }, [feed, own, finish, remember, t]);
+    if (audioPath.current || audioAttempts.current[phase] >= 3) return;
+    const path = `/api${pathFor(own.deviceId)}/media?call_id=${encodeURIComponent(id)}`;
+    audioPath.current = path;
+    audioAttempts.current[phase]++;
+    setAudioState("waiting");
+    source.connect(path, (state) => {
+      if (audio.current !== source || audioPath.current !== path) return;
+      if (state === "lost") audioPath.current = "";
+      setAudioState(state);
+    });
+  }, [feed, own, finish, remember, pending, t]);
 
   const device = devices.find((item) => item.id === deviceId);
   const available = Boolean((device?.physicalPresent ?? device?.running) && device?.controlOnline !== false);
@@ -225,7 +206,9 @@ export default function PhonePage() {
   const incoming = !own && feed ? incomingCall(feed) : undefined;
   const call = own && feed ? findCall(feed, own) : undefined;
   let status = notice;
-  if (own?.incoming && (!call || call.state === 4 || call.state === "ringing")) {
+  if (own && !feed) {
+    status = t("正在重新获取通话状态");
+  } else if (own?.incoming && (!call || call.state === 4 || call.state === "ringing")) {
     status = t("正在接通");
   } else if (call) {
     const state = typeof call.state === "number" ? CELLULAR_STATES[call.state] : IMS_STATES[call.state];
@@ -292,6 +275,9 @@ export default function PhonePage() {
         void endCall(entry, true).catch(() => {});
         return;
       }
+      callRequest.current?.abort();
+      callRequest.current = null;
+      setFeed(null);
       remember(entry);
       void loadCalls(deviceId);
     } catch (failure) {
@@ -319,9 +305,14 @@ export default function PhonePage() {
   async function hangup() {
     if (!own || pending) return;
     setPending("hangup");
+    audio.current?.setActive(false);
     setError("");
     try {
-      await endCall(own);
+      const accepted = await endCall(own);
+      if (!accepted) {
+        if (alive.current) setError(t("暂时无法确认本次通话，请稍后再挂断。"));
+        return;
+      }
       if (alive.current) {
         finish(t("通话结束"));
         void loadCalls(deviceId);
@@ -438,7 +429,9 @@ export default function PhonePage() {
 
         <div role="status" className="mt-3 min-h-5 text-sm text-slate-600 dark:text-slate-300">
           {status || (!own && !incoming && otherCall ? t("设备上已有语音通话") : "")}
-          {audioState === "connected" && <span className="ml-2 text-emerald-700 dark:text-emerald-400">{t("音频已连接")}</span>}
+          {audioState === "connected" && own && call && <span className="ml-2 text-emerald-700 dark:text-emerald-400">
+            {mediaPhase(own, call) === "early" ? t("正在收听呼叫提示音，麦克风已关闭") : t("音频已连接")}
+          </span>}
           {audioState === "waiting" && <span className="ml-2">{t("正在等待通话音频")}</span>}
         </div>
         {(error || feedError || audioState === "lost") && (

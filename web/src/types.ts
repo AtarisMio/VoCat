@@ -93,6 +93,7 @@ export interface ModemSummary {
   homeCarrierPlmn?: string;
   homeCarrierCountryCode?: string;
   serviceBlocked?: boolean;
+  cellularVoiceOnly?: boolean;
   blockedReason?: string;
   networkMode: string;
   networkDuplex?: string;
@@ -185,6 +186,8 @@ export interface DashboardDevice {
   name: string;
   deviceType: DeviceType;
   interface: string;
+  cellularInterface?: string;
+  cellularDeviceId?: string;
   proxyPort: number;
   publicIp: string;
   healthy: boolean;
@@ -205,6 +208,16 @@ export interface DashboardHostInfo {
   diskModel: string;
 }
 
+export interface DashboardCellularLink {
+  interface: string;
+  deviceIds: string[];
+  rxBytes: number;
+  txBytes: number;
+  rxBps: number;
+  txBps: number;
+  available: boolean;
+}
+
 export interface DashboardHostPerf {
   cpuPercent: number;
   memoryPercent: number;
@@ -217,6 +230,13 @@ export interface DashboardHostPerf {
   netTxBps: number;
   netAvailable?: boolean;
   netInterface?: string;
+  cellularNetwork?: {
+    rxBytes?: number;
+    txBytes?: number;
+    available: boolean;
+    interfaces: string[];
+    links?: DashboardCellularLink[];
+  };
 }
 
 export interface DashboardHost {
@@ -233,6 +253,7 @@ export interface DashboardUpcomingTask {
 }
 
 export interface DeviceOverview extends DeviceListItem {
+  hardwareDriver?: string;
   atPort?: string;
   audioDevice?: string;
   backendMode?: string;

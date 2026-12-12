@@ -2,6 +2,7 @@ import { useEffect, type ReactNode } from "react";
 import { SettingsRegular, DeleteRegular, SaveRegular } from "@fluentui/react-icons";
 import { Button, Input, Select } from "../ui";
 import { isDeviceOnline, isQmiControl } from "./shared";
+import { DeviceSIPCard } from "./DeviceSIPCard";
 import { CellularIMSConfigCard } from "./CellularIMSConfigCard";
 import type { DeviceConfig } from "../../types";
 import type { DeviceDetail } from "./types";
@@ -29,10 +30,11 @@ function Field({ label, children }: { label: ReactNode; children: ReactNode }) {
 
 export function DeviceConfigTab({ editConfig, deviceStatus, saving, deleting, onSave, onDelete, onEditConfig }: DeviceConfigTabProps) {
   const { t } = useI18n();
-  const controlDevice = deviceStatus?.controlDevice || editConfig?.controlDevice;
-  const interfaceName = deviceStatus?.interface || editConfig?.interface;
-  const atPort = deviceStatus?.atPort || editConfig?.atPort;
-  const usbPath = deviceStatus?.usbPath || editConfig?.usbPath;
+  // Empty is an explicit live result when a device is unplugged.
+  const controlDevice = deviceStatus?.controlDevice ?? editConfig?.controlDevice;
+  const interfaceName = deviceStatus?.interface ?? editConfig?.interface;
+  const atPort = deviceStatus?.atPort ?? editConfig?.atPort;
+  const usbPath = deviceStatus?.usbPath ?? editConfig?.usbPath;
   const isQmi = isQmiControl(controlDevice);
   const isMbim = String(editConfig?.deviceBackend || "").toLowerCase() === "mbim";
 	const isReader = editConfig?.deviceType === "usb_sim_reader";
@@ -105,6 +107,16 @@ export function DeviceConfigTab({ editConfig, deviceStatus, saving, deleting, on
               placeholder={isReader ? t("可选：填写 15 位 IMEI 用于 VoWiFi（留空则使用默认）") : t("自动识别（添加时绑定）")}
             />
           </Field>
+          {deviceStatus?.hardwareDriver === "ec20-native" && (
+            <Field label={t("硬件驱动")}>
+              <Input value="EC20 Native" disabled />
+            </Field>
+          )}
+          {deviceStatus?.modem?.cellularVoiceOnly && (
+            <Field label={t("SIM 卡服务")}>
+              <Input value={t("蜂窝通话、接收短信")} disabled />
+            </Field>
+          )}
           <Field label={t("设备路径")}>
             <Input value={usbPath || ""} disabled placeholder={t("由系统自动探测")} />
           </Field>
@@ -142,6 +154,7 @@ export function DeviceConfigTab({ editConfig, deviceStatus, saving, deleting, on
               />
             </div>
           </div>
+          <DeviceSIPCard key={editConfig.id} deviceId={editConfig.id} />
           {supportsCellularIMS ? (
             <div className="lg:col-span-2">
               <CellularIMSConfigCard deviceId={editConfig.id} deviceOnline={deviceOnline} />

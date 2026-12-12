@@ -280,6 +280,7 @@ export function unbindSSOAccount(expectedRevision: number) {
 
 export function apiMessage(error: unknown) {
   if (error instanceof ApiError) {
+    if (error.code === "sip_device_in_use") return tl("请先在设备配置中停用该 SIP 分机，再删除设备或更换绑定的模块。");
     const suffix = error.requestId ? `（${tl("请求")} ${error.requestId}）` : "";
     return `${error.message}${suffix}`;
   }

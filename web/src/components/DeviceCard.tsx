@@ -2,15 +2,20 @@ import {
   Cellular3GRegular, Cellular4GRegular, Cellular5GRegular, CellularData1Regular,
   Wifi1Regular,
 } from "@fluentui/react-icons";
-import type { DashboardDevice } from "../types";
+import type { DashboardCellularLink, DashboardDevice } from "../types";
 import { cx, signalBars, signalColor } from "../lib/utils";
 import { deviceTypeImage } from "../lib/deviceTypes";
+import { NetworkTrafficRow } from "./dashboard/HostPerfCard";
 import { StatusDot } from "./ui/StatusDot";
 import { useI18n } from "../lib/i18n";
 
 const BAR_HEIGHTS = ["h-1/4", "h-2/4", "h-3/4", "h-full"];
 
-export function DeviceCard({ device, onOpen }: { device: DashboardDevice; onOpen: (id: string) => void }) {
+export function DeviceCard({ device, cellular, onOpen }: {
+  device: DashboardDevice;
+  cellular?: DashboardCellularLink;
+  onOpen: (id: string) => void;
+}) {
   const { t } = useI18n();
   const mode = `${device.networkDuplex ? `${device.networkDuplex} ` : ""}${device.networkMode || ""}`.trim();
   const up = mode.toUpperCase();
@@ -30,6 +35,7 @@ export function DeviceCard({ device, onOpen }: { device: DashboardDevice; onOpen
   const second = words.length > 1 ? words[1] : words[0] || "";
   const isLte = second.toUpperCase() === "LTE";
   const bars = signalBars(device.signalDbm);
+  const cellularInterface = cellular?.interface || device.cellularInterface;
 
   return (
     <button
@@ -53,7 +59,7 @@ export function DeviceCard({ device, onOpen }: { device: DashboardDevice; onOpen
             </div>
           </div>
         </div>
-        <div className="space-y-4">
+        <div className="space-y-3">
           <div className="flex items-center justify-between rounded-xl border border-gray-100 bg-gray-50/50 p-3 dark:border-white/5 dark:bg-white/5">
             <div className="flex min-w-0 items-center gap-2">
               <div className="flex items-center gap-1.5 opacity-80">
@@ -77,6 +83,21 @@ export function DeviceCard({ device, onOpen }: { device: DashboardDevice; onOpen
               </div>
             )}
           </div>
+          {cellularInterface ? (
+            <div className="space-y-1.5">
+              <NetworkTrafficRow
+                label={t("实时速率")}
+                detail={cellularInterface}
+                bytes={cellular?.available ? { tx: cellular.txBps, rx: cellular.rxBps } : null}
+                perSecond
+              />
+              <NetworkTrafficRow
+                label={t("累计流量")}
+                detail={`${t("当前接入网卡自创建以来的累计流量")} · ${cellularInterface}`}
+                bytes={cellular ? { tx: cellular.txBytes, rx: cellular.rxBytes } : null}
+              />
+            </div>
+          ) : null}
         </div>
       </div>
     </button>

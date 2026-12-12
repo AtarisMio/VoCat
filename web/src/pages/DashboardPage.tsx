@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { api } from "../api";
 import type { DashboardDevice, DashboardHost, DashboardUpcomingTask } from "../types";
 import { usePolling } from "../lib/usePolling";
+import { cellularLinkForDevice } from "../lib/deviceBinding";
 import { useI18n } from "../lib/i18n";
 import { PageHeader } from "../components/ui/PageHeader";
 import { RefreshButton } from "../components/ui/RefreshButton";
@@ -73,6 +74,7 @@ export default function DashboardPage() {
 
   const total = devices.length;
   const online = devices.filter((d) => d?.healthy).length;
+  const cellularLinks = host?.perf?.cellularNetwork?.links;
   const openDevice = (id: string) => navigate(`/devices?device=${encodeURIComponent(id)}&tab=overview`);
 
   return (
@@ -98,7 +100,12 @@ export default function DashboardPage() {
       ) : (
         <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
           {devices.map((d) => (
-            <DeviceCard key={d.id} device={d} onOpen={openDevice} />
+            <DeviceCard
+              key={d.id}
+              device={d}
+              cellular={cellularLinkForDevice(d, cellularLinks)}
+              onOpen={openDevice}
+            />
           ))}
         </div>
       )}

@@ -38,6 +38,8 @@ import { SMSRateLimitCard } from "../components/settings/SMSRateLimitCard";
 import { SMSAutoClearCard } from "../components/settings/SMSAutoClearCard";
 import { SMSOtpCleanupCard } from "../components/settings/SMSOtpCleanupCard";
 import { YakPushCard } from "../components/settings/YakPushCard";
+import type { SIPSettings } from "../components/settings/sipAccounts";
+import { SIPSettingsCard } from "../components/settings/SIPSettingsCard";
 
 import { VoWiFiMTUCard } from "../components/settings/VoWiFiMTUCard";
 
@@ -74,6 +76,7 @@ export default function SettingsPage() {
   const [password, setPassword] = useState<PasswordForm>(EMPTY_PASSWORD);
   const [forms, setForms] = useState<NotifyForms>(defaultNotifyForms);
   const [devices, setDevices] = useState<DeviceListItem[] | null>(null);
+  const [sipSettings, setSIPSettings] = useState<SIPSettings | null>(null);
   const [devicesFailed, setDevicesFailed] = useState(false);
   const devicesRequested = useRef(false);
   const [clearedChannels, setClearedChannels] = useState<ClearableNotificationChannel[]>([]);
@@ -881,7 +884,8 @@ export default function SettingsPage() {
           </>
         ) : null}
 
-        <YakPushCard />
+        <SIPSettingsCard devices={devices} devicesFailed={devicesFailed} onLoaded={setSIPSettings} />
+        <YakPushCard sipSettings={sipSettings} />
         <div className="notify-card ui-card group relative overflow-hidden p-8 lg:col-span-2">
           <CardDecor />
           <div className="relative z-10 mb-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">

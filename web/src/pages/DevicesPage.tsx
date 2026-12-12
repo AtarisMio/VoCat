@@ -4,6 +4,7 @@ import { ArrowSyncRegular, AddRegular, ChevronLeftRegular } from "@fluentui/reac
 import { api, apiMessage, camelize } from "../api";
 import type { CardPolicy, DeviceConfig, DeviceListItem, DiscoveredDevice } from "../types";
 import { usePolling } from "../lib/usePolling";
+import { configForSave } from "../lib/deviceBinding";
 import { useMediaQuery } from "../lib/useMediaQuery";
 import { Button, PageHeader, RefreshButton, ErrorState, ListSkeleton, Tabs, confirmDialog, message } from "../components/ui";
 import { DeviceListPanel, type StatusFilter, type SortDir, type SortKey } from "../components/devices/DeviceListPanel";
@@ -378,12 +379,13 @@ export default function DevicesPage() {
   }, [navigate]);
   const handleSaveConfig = useCallback(async () => {
     const id = selectedIdRef.current.trim();
-    if (!id || !editConfig) return;
+    const live = detailRef.current;
+    if (!id || editConfig?.id !== id || live?.id !== id) return;
     setSaving(true);
     try {
       const res = await api<{ requiresRestart?: boolean; warning?: string }>(`/devices/${id}`, {
         method: "PUT",
-        body: { config: editConfig },
+        body: { config: configForSave(editConfig, live) },
       });
       if (res?.warning) message.warning(res.warning);
       else if (res?.requiresRestart) message.warning(t("配置已保存，但部分变更需要重启服务后生效"));
@@ -687,7 +689,7 @@ export default function DevicesPage() {
         key={detail.id}
         device={detail}
         simOperatorDisplay={simOperator}
-        customPhoneNumber={cardPolicy?.iccid === detail.modem?.iccid ? cardPolicy.customPhoneNumber : ""}
+        customPhoneNumber={cardPolicy && cardPolicy.iccid === detail.modem?.iccid ? cardPolicy.customPhoneNumber : ""}
         trafficSpeedRx={''}
         trafficSpeedTx={''}
         trafficMinuteRx={''}
@@ -795,7 +797,7 @@ export default function DevicesPage() {
                     <DeviceAtTab deviceId={detail.id} backendMode={detail.backendMode} atPort={detail.atPort} running={detail.running} />
                   ) : null}
                   {activeTab === "ussd" ? <DeviceUssdTab deviceId={detail.id} /> : null}
-                  {activeTab === "config" ? (
+                  {activeTab === "config" && detail.id === selectedId && editConfig?.id === selectedId ? (
                     <DeviceConfigTab editConfig={editConfig} deviceStatus={detail} saving={saving} deleting={deleting} onSave={handleSaveConfig} onDelete={handleDeleteDevice} onEditConfig={setEditConfig} />
                   ) : null}
                   {activeTab === "card" ? (
