@@ -10,20 +10,18 @@ import (
 
 	"github.com/coder/websocket"
 
+	"vocat/internal/cellularpcm"
 	"vocat/internal/store"
+	"vocat/internal/vowifi"
 )
 
 const maxCallMediaMessage = 16 << 10
 
 // handleCallMedia upgrades an authenticated same-origin request to a binary
 // PCM bridge. Each WebSocket message contains little-endian signed 16-bit,
-// 8 kHz, mono samples. RTP and codec details remain inside the IMS provider.
+// 8 kHz, mono samples from the active IMS or USB modem voice call.
 func (s *Server) handleCallMedia(w http.ResponseWriter, r *http.Request, config store.Device) bool {
 	if !requireMethod(w, r, http.MethodGet) {
-		return true
-	}
-	if s.callTransport(config.ID) != "vowifi" {
-		writeError(w, http.StatusNotImplemented, "call_media_unavailable", "browser audio is only available for an active VoWiFi IMS call")
 		return true
 	}
 	callID := strings.TrimSpace(r.URL.Query().Get("call_id"))
@@ -31,12 +29,25 @@ func (s *Server) handleCallMedia(w http.ResponseWriter, r *http.Request, config 
 		writeError(w, http.StatusBadRequest, "invalid_call_id", "call_id is required")
 		return true
 	}
-	controller, ok := s.vowifi.(VoWiFiCallMediaController)
-	if !ok {
-		writeError(w, http.StatusNotImplemented, "call_media_unavailable", "the active IMS session does not expose RTP media")
-		return true
+	var media vowifi.CallMedia
+	var native cellularMediaBinding
+	var err error
+	isNative := s.callTransport(config.ID) == "cellular"
+	if isNative {
+		if !cellularMediaOwner.TryLock() {
+			writeError(w, http.StatusConflict, "call_media_in_use", "call audio is already connected")
+			return true
+		}
+		defer cellularMediaOwner.Unlock()
+		native, err = s.cellularMediaBinding(r.Context(), config, callID)
+	} else {
+		controller, ok := s.vowifi.(VoWiFiCallMediaController)
+		if !ok {
+			writeError(w, http.StatusNotImplemented, "call_media_unavailable", "the active IMS session does not expose RTP media")
+			return true
+		}
+		media, err = controller.CallMedia(r.Context(), config.ID, callID)
 	}
-	media, err := controller.CallMedia(r.Context(), config.ID, callID)
 	if err != nil {
 		writeError(w, http.StatusConflict, "call_media_unavailable", err.Error())
 		return true
@@ -51,6 +62,29 @@ func (s *Server) handleCallMedia(w http.ResponseWriter, r *http.Request, config 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	defer connection.Close(websocket.StatusNormalClosure, "call media closed")
+	if isNative {
+		if !s.cellularMediaStillMatches(ctx, native) {
+			_ = connection.Close(websocket.StatusPolicyViolation, "native voice call changed")
+			return true
+		}
+		audio, err := cellularpcm.Open(ctx, native.audio)
+		if err != nil {
+			s.logger.Debug("could not open USB modem audio", "device_id", config.ID, "error", err)
+			_ = connection.Close(websocket.StatusInternalError, "USB modem audio unavailable")
+			return true
+		}
+		media = audio
+		watchDone := make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			s.watchCellularMedia(ctx, cancel, native)
+		}()
+		defer func() {
+			cancel()
+			_ = audio.Close()
+			<-watchDone
+		}()
+	}
 
 	downlink := make(chan error, 1)
 	go func() {

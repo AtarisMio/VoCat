@@ -936,14 +936,43 @@ func (manager *Manager) ExecuteAT(
 	id string,
 	command string,
 ) (modem.Response, error) {
-	state, err := manager.lookup(id)
+	state, err := manager.lockATDevice(ctx, id)
 	if err != nil {
 		return modem.Response{}, err
 	}
-	if err := lockMutexContext(ctx, &state.opMu); err != nil {
-		return modem.Response{}, err
+	defer state.opMu.Unlock()
+	return manager.executeATLocked(ctx, id, state, command)
+}
+
+// WithCellularCallAT serializes a cellular call check and action against other
+// operations on the same modem. The callback must use the provided dispatcher.
+func (manager *Manager) WithCellularCallAT(
+	ctx context.Context,
+	id string,
+	run func(func(context.Context, string) (modem.Response, error)) error,
+) error {
+	state, err := manager.lockATDevice(ctx, id)
+	if err != nil {
+		return err
 	}
 	defer state.opMu.Unlock()
+	return run(func(commandCtx context.Context, command string) (modem.Response, error) {
+		return manager.executeATLocked(commandCtx, id, state, command)
+	})
+}
+
+func (manager *Manager) lockATDevice(ctx context.Context, id string) (*managedDevice, error) {
+	state, err := manager.lookup(id)
+	if err != nil {
+		return nil, err
+	}
+	if err := lockMutexContext(ctx, &state.opMu); err != nil {
+		return nil, err
+	}
+	return state, nil
+}
+
+func (manager *Manager) executeATLocked(ctx context.Context, id string, state *managedDevice, command string) (modem.Response, error) {
 	if err := manager.validateActive(id, state); err != nil {
 		return modem.Response{}, err
 	}

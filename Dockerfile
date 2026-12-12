@@ -38,7 +38,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build \
 FROM alpine:3.20
 # nftables lets the VoWiFi TUN accept network-originated SIP on OpenWrt fw4
 # hosts (see the Docker section of the README).
-RUN apk add --no-cache ca-certificates ccid iproute2 nftables pcsc-lite qmi-utils tzdata && \
+RUN apk add --no-cache alsa-utils ca-certificates ccid iproute2 nftables pcsc-lite qmi-utils tzdata && \
     addgroup -S -g 1000 vocat && \
     adduser -S -D -H -u 1000 -G vocat vocat
 

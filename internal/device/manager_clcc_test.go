@@ -2,6 +2,7 @@ package device
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -103,4 +104,33 @@ func TestManagerSupportsCLCCHonorsCallerContext(t *testing.T) {
 	if _, err := manager.SupportsCLCC(ctx, id); err == nil {
 		t.Fatal("SupportsCLCC returned no error while the device lock was held")
 	}
+}
+
+func TestCellularCallATSequenceKeepsCompetingCommandsOut(t *testing.T) {
+	client := &transcriptClient{steps: []clientStep{
+		{command: "AT+CLCC", response: modem.Response{Final: "OK"}},
+		{command: "ATA", response: modem.Response{Final: "OK"}},
+		{command: "AT+CLCC", response: modem.Response{Final: "OK"}},
+	}}
+	manager, id := newStartedTestManager(t, client)
+	ctx := context.Background()
+	err := manager.WithCellularCallAT(ctx, id, func(execute func(context.Context, string) (modem.Response, error)) error {
+		if _, err := execute(ctx, "AT+CLCC"); err != nil {
+			return err
+		}
+		quick, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+		defer cancel()
+		if _, err := manager.ExecuteAT(quick, id, "ATH"); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("competing command returned %v before the sequence unlocked", err)
+		}
+		_, err := execute(ctx, "ATA")
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.ExecuteAT(ctx, id, "AT+CLCC"); err != nil {
+		t.Fatal(err)
+	}
+	client.assertDone(t)
 }

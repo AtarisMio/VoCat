@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import {
   BoardRegular,
+  CallRegular,
   DocumentTextRegular,
   GlobeRegular,
   MailRegular,
@@ -30,6 +31,7 @@ const NAV = [
   { to: "/", label: "仪表盘", icon: BoardRegular, end: true },
   { to: "/devices", label: "设备管理", icon: RouterRegular },
   { to: "/proxy", label: "代理管理", icon: GlobeRegular },
+  { to: "/phone", label: "电话", icon: CallRegular },
   { to: "/sms", label: "短信检测", icon: MailRegular },
   { to: "/automatic-tasks", label: "自动任务", icon: SendClockRegular },
   { to: "/logs", label: "实时日志", icon: DocumentTextRegular },

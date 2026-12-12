@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -15,11 +16,22 @@ import (
 
 const maxCallDuration = 10 * time.Minute
 
+var (
+	errCellularAnswerCallList = errors.New("the modem call list could not be confirmed")
+	errCellularAnswerTarget   = errors.New("the identified incoming cellular voice call cannot be isolated for answer")
+	errCellularAnswerAudio    = errors.New("browser audio is unavailable")
+)
+
 func (s *Server) handleCalls(w http.ResponseWriter, r *http.Request, config store.Device, physicalID string) bool {
 	if !requireMethod(w, r, http.MethodGet) {
 		return true
 	}
 	transport := s.callTransport(config.ID)
+	result := map[string]any{
+		"device_id":               config.ID,
+		"transport":               transport,
+		"browser_audio_available": s.browserCallAudioAvailable(config, transport),
+	}
 	if transport == "vowifi" {
 		controller, ok := s.vowifi.(VoWiFiCallController)
 		if !ok {
@@ -31,9 +43,11 @@ func (s *Server) handleCalls(w http.ResponseWriter, r *http.Request, config stor
 			writeError(w, http.StatusServiceUnavailable, "vowifi_call_failed", err.Error())
 			return true
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{
-			"device_id": config.ID, "transport": transport, "calls": calls,
-		}})
+		if calls == nil {
+			calls = []vowifi.Call{}
+		}
+		result["calls"] = calls
+		writeJSON(w, http.StatusOK, map[string]any{"data": result})
 		return true
 	}
 	// Firmware without a call-list implementation answers AT+CLCC with a
@@ -49,14 +63,9 @@ func (s *Server) handleCalls(w http.ResponseWriter, r *http.Request, config stor
 		s.writeDeviceError(w, err)
 		return true
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"data": map[string]any{
-			"device_id": config.ID,
-			"transport": transport,
-			"calls":     parseCLCC(response),
-			"raw":       response.Text(),
-		},
-	})
+	result["calls"] = parseCLCC(response)
+	result["raw"] = response.Text()
+	writeJSON(w, http.StatusOK, map[string]any{"data": result})
 	return true
 }
 
@@ -68,11 +77,15 @@ func (s *Server) handleCallAction(w http.ResponseWriter, r *http.Request, config
 	duration := time.Duration(0)
 	number := ""
 	callID := ""
+	expectedTransport := ""
+	requireBrowserAudio := false
 	switch action {
 	case "dial":
 		var request struct {
-			Number          string `json:"number"`
-			DurationSeconds int    `json:"duration_seconds"`
+			Number              string `json:"number"`
+			DurationSeconds     int    `json:"duration_seconds"`
+			Transport           string `json:"transport"`
+			RequireBrowserAudio bool   `json:"require_browser_audio"`
 		}
 		if err := s.decodeJSON(w, r, &request); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -88,33 +101,54 @@ func (s *Server) handleCallAction(w http.ResponseWriter, r *http.Request, config
 			writeError(w, http.StatusBadRequest, "invalid_duration", "duration_seconds must be 0 (no automatic hang-up) or between 1 and 600")
 			return true
 		}
+		expectedTransport = request.Transport
+		requireBrowserAudio = request.RequireBrowserAudio
 		command = "ATD" + number + ";"
 	case "answer":
 		var request struct {
-			CallID string `json:"call_id"`
+			CallID              string `json:"call_id"`
+			Transport           string `json:"transport"`
+			RequireBrowserAudio bool   `json:"require_browser_audio"`
 		}
 		if err := s.decodeJSON(w, r, &request); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 			return true
 		}
 		callID = strings.TrimSpace(request.CallID)
+		expectedTransport = request.Transport
+		requireBrowserAudio = request.RequireBrowserAudio
 		command = "ATA"
 	case "hangup":
 		var request struct {
-			CallID string `json:"call_id"`
+			CallID    string `json:"call_id"`
+			Transport string `json:"transport"`
 		}
 		if err := s.decodeJSON(w, r, &request); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 			return true
 		}
 		callID = strings.TrimSpace(request.CallID)
+		expectedTransport = request.Transport
 		command = "ATH"
 	default:
 		writeError(w, http.StatusNotFound, "not_found", "call action not found")
 		return true
 	}
 
+	expectedTransport = strings.TrimSpace(expectedTransport)
+	if expectedTransport != "" && expectedTransport != "vowifi" && expectedTransport != "cellular" {
+		writeError(w, http.StatusBadRequest, "invalid_call_transport", "transport must be vowifi or cellular")
+		return true
+	}
 	transport := s.callTransport(config.ID)
+	if expectedTransport != "" && expectedTransport != transport {
+		writeError(w, http.StatusConflict, "call_transport_changed", "the requested call transport is no longer available")
+		return true
+	}
+	if requireBrowserAudio && !s.browserCallAudioAvailable(config, transport) {
+		writeError(w, http.StatusConflict, "call_media_unavailable", "browser audio is unavailable on the current call transport")
+		return true
+	}
 	if transport == "vowifi" {
 		controller, ok := s.vowifi.(VoWiFiCallController)
 		if !ok {
@@ -162,10 +196,40 @@ func (s *Server) handleCallAction(w http.ResponseWriter, r *http.Request, config
 		return true
 	}
 	operationContext, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-	response, err := s.devices.ExecuteAT(operationContext, physicalID, command)
-	cancel()
+	defer cancel()
+	if action == "dial" && requireBrowserAudio && !s.prepareBrowserCellularDial(operationContext, w, config, physicalID) {
+		return true
+	}
+	if action == "hangup" && expectedTransport == "cellular" && callID != "" {
+		calls, ok := s.cellularCallListForAction(operationContext, w, physicalID)
+		if !ok {
+			return true
+		}
+		// ATH ends calls at modem scope. Use it only if the requested index
+		// identifies the sole non-conference voice call.
+		if len(calls) != 1 || calls[0].index != callID || calls[0].multiparty {
+			writeError(w, http.StatusConflict, "cellular_call_unconfirmed", "the identified cellular voice call cannot be isolated for hangup")
+			return true
+		}
+	}
+	var response modem.Response
+	var err error
+	if action == "answer" && (callID != "" || requireBrowserAudio) {
+		response, callID, err = s.answerIdentifiedCellularCall(operationContext, config, physicalID, callID, requireBrowserAudio)
+	} else {
+		response, err = s.devices.ExecuteAT(operationContext, physicalID, command)
+	}
 	if err != nil {
-		s.writeDeviceError(w, err)
+		switch {
+		case errors.Is(err, errCellularAnswerCallList):
+			writeError(w, http.StatusConflict, "call_list_unavailable", err.Error())
+		case errors.Is(err, errCellularAnswerTarget):
+			writeError(w, http.StatusConflict, "cellular_call_unconfirmed", err.Error())
+		case errors.Is(err, errCellularAnswerAudio):
+			writeError(w, http.StatusConflict, "call_media_unavailable", err.Error())
+		default:
+			s.writeDeviceError(w, err)
+		}
 		return true
 	}
 	if !strings.EqualFold(strings.TrimSpace(response.Final), "OK") {
@@ -183,13 +247,124 @@ func (s *Server) handleCallAction(w http.ResponseWriter, r *http.Request, config
 		}
 	}
 	s.recordAudit(r.Context(), "admin", "call."+action, "device", config.ID, "success", transport)
-	writeJSON(w, http.StatusAccepted, map[string]any{
-		"data": map[string]any{
-			"accepted": true, "action": action, "number": number,
-			"duration_seconds": int(duration / time.Second), "transport": transport,
-		},
-	})
+	result := map[string]any{
+		"accepted": true, "action": action, "number": number,
+		"duration_seconds": int(duration / time.Second), "transport": transport,
+	}
+	if action == "answer" && callID != "" {
+		result["call_id"] = callID
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"data": result})
 	return true
+}
+
+func (s *Server) answerIdentifiedCellularCall(ctx context.Context, config store.Device, physicalID, callID string, browserAudio bool) (modem.Response, string, error) {
+	if !s.supportsCLCC(ctx, physicalID) {
+		return modem.Response{}, "", errCellularAnswerCallList
+	}
+	var response modem.Response
+	var answeredID string
+	run := func(execute cellularCallAT) error {
+		call, err := readRingingCellularCall(ctx, execute, callID)
+		if err != nil {
+			return err
+		}
+		if browserAudio {
+			if err := s.prepareCellularCallAudioWithAT(ctx, config, physicalID, execute); err != nil {
+				return fmt.Errorf("%w: %w", errCellularAnswerAudio, err)
+			}
+		}
+		current, err := readRingingCellularCall(ctx, execute, call.index)
+		if err != nil {
+			return err
+		}
+		if current != call {
+			return errCellularAnswerTarget
+		}
+		// ATA acts on the modem's foreground call. The two snapshots must
+		// describe the same sole incoming call before it is safe to answer.
+		response, err = execute(ctx, "ATA")
+		answeredID = call.index
+		return err
+	}
+	err := s.withCellularCallAT(ctx, physicalID, run)
+	return response, answeredID, err
+}
+
+func readCellularVoiceSnapshot(ctx context.Context, execute cellularCallAT) ([]cellularVoiceCall, error) {
+	response, err := execute(ctx, "AT+CLCC")
+	if err != nil {
+		return nil, err
+	}
+	calls, err := readCellularVoiceCalls(response)
+	if err != nil {
+		return nil, errCellularAnswerCallList
+	}
+	return calls, nil
+}
+
+func readRingingCellularCall(ctx context.Context, execute cellularCallAT, callID string) (cellularVoiceCall, error) {
+	calls, err := readCellularVoiceSnapshot(ctx, execute)
+	if err != nil {
+		return cellularVoiceCall{}, err
+	}
+	return onlyRingingCellularCall(calls, callID)
+}
+
+func onlyRingingCellularCall(calls []cellularVoiceCall, callID string) (cellularVoiceCall, error) {
+	if len(calls) != 1 {
+		return cellularVoiceCall{}, errCellularAnswerTarget
+	}
+	call := calls[0]
+	if call.direction != 1 || call.state != 4 || call.multiparty || (callID != "" && call.index != callID) {
+		return cellularVoiceCall{}, errCellularAnswerTarget
+	}
+	return call, nil
+}
+
+// browserCallAudioAvailable reports transport capability before dialing. The
+// call itself can still fail to negotiate a compatible media stream.
+func (s *Server) browserCallAudioAvailable(config store.Device, transport string) bool {
+	if transport == "vowifi" {
+		_, supportsCalls := s.vowifi.(VoWiFiCallController)
+		_, supportsMedia := s.vowifi.(VoWiFiCallMediaController)
+		return supportsCalls && supportsMedia
+	}
+	return s.cellularCallAudioAvailable(config)
+}
+
+func (s *Server) prepareBrowserCellularDial(ctx context.Context, w http.ResponseWriter, config store.Device, physicalID string) bool {
+	calls, ok := s.cellularCallListForAction(ctx, w, physicalID)
+	if !ok {
+		return false
+	}
+	if len(calls) != 0 {
+		writeError(w, http.StatusConflict, "cellular_call_in_progress", "a cellular voice call is already in progress")
+		return false
+	}
+	if err := s.prepareCellularCallAudio(ctx, config, physicalID); err != nil {
+		writeError(w, http.StatusConflict, "call_media_unavailable", err.Error())
+		return false
+	}
+	return true
+}
+
+func (s *Server) cellularCallListForAction(ctx context.Context, w http.ResponseWriter, physicalID string) ([]cellularVoiceCall, bool) {
+	if !s.supportsCLCC(ctx, physicalID) {
+		writeError(w, http.StatusConflict, "call_list_unavailable", "the modem cannot identify an active cellular voice call")
+		return nil, false
+	}
+	response, err := s.devices.ExecuteAT(ctx, physicalID, "AT+CLCC")
+	if err != nil {
+		s.writeDeviceError(w, err)
+		return nil, false
+	}
+	calls, err := readCellularVoiceCalls(response)
+	if err != nil {
+		writeError(w, http.StatusConflict, "call_list_unavailable", "the modem call list could not be confirmed")
+		return nil, false
+	}
+	return calls, true
 }
 
 func resolveVoWiFiCallID(controller VoWiFiCallController, deviceID, id, requiredState string) (string, error) {
