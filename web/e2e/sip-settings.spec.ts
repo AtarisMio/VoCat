@@ -17,7 +17,7 @@ async function mockSIPSettings(page: Page, overrides: Record<string, unknown> = 
     "/api/settings/security": { mode: "internal", allowed_cidrs: [], trust_proxy_headers: false },
     "/api/settings/tokens": { tokens: [] },
     "/api/settings/yak-push/replay": {
-      auto_replay: true, retry_unconfirmed: false, retention_days: 7, per_device_limit: 200,
+      auto_replay: true, preview_body: false, retry_unconfirmed: false, retention_days: 7, per_device_limit: 200,
       poll_seconds: 2, batch_size: 8, pending_count: 0,
     },
     "/api/devices": { devices },

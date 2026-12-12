@@ -16,6 +16,20 @@ type YakSMSReplayPolicy struct {
 	PollSeconds      int  `json:"poll_seconds"`
 	BatchSize        int  `json:"batch_size"`
 	RetryUnconfirmed bool `json:"retry_unconfirmed"`
+	PreviewBody      bool `json:"preview_body"`
+	previewAfterID   int64
+}
+
+// Record the moment of opt-in using the monotonic SMS ID. Never preview
+// older SMS, even if a relay outage left them without a generic reminder.
+// Keep this internal cursor out of the HTTP API.
+type storedYakSMSPolicy struct {
+	YakSMSReplayPolicy
+	PreviewAfterID int64 `json:"preview_after_id,omitempty"`
+}
+
+func (p YakSMSReplayPolicy) AllowsPreview(id int64) bool {
+	return p.PreviewBody && id > p.previewAfterID
 }
 
 func DefaultYakSMSReplayPolicy() YakSMSReplayPolicy {
@@ -34,27 +48,52 @@ func (p YakSMSReplayPolicy) Valid() bool {
 var errInvalidYakSMSReplayPolicy = errors.New("invalid Yak SMS replay policy")
 
 func (s *Store) YakSMSReplayPolicy(ctx context.Context) (YakSMSReplayPolicy, error) {
-	setting, err := s.AppSetting(ctx, yakSMSReplayPolicyKey)
+	return readYakSMSPolicy(ctx, s.db)
+}
+
+func readYakSMSPolicy(ctx context.Context, db contextQueryExecer) (YakSMSReplayPolicy, error) {
+	setting, err := appSetting(db.QueryRowContext(ctx, appSettingSelect+` WHERE key = ?`, yakSMSReplayPolicyKey))
 	if errors.Is(err, ErrNotFound) {
 		return DefaultYakSMSReplayPolicy(), nil
 	}
 	if err != nil {
 		return YakSMSReplayPolicy{}, err
 	}
-	var policy YakSMSReplayPolicy
-	if err := json.Unmarshal(setting.Value, &policy); err != nil || !policy.Valid() {
+	var policy storedYakSMSPolicy
+	if err := json.Unmarshal(setting.Value, &policy); err != nil || !policy.Valid() || policy.PreviewAfterID < 0 {
 		return YakSMSReplayPolicy{}, errInvalidYakSMSReplayPolicy
 	}
-	return policy, nil
+	policy.previewAfterID = policy.PreviewAfterID
+	return policy.YakSMSReplayPolicy, nil
 }
 
 func (s *Store) SaveYakSMSReplayPolicy(ctx context.Context, p YakSMSReplayPolicy) error {
 	if !p.Valid() {
 		return errInvalidYakSMSReplayPolicy
 	}
-	raw, err := json.Marshal(p)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	return s.UpsertAppSetting(ctx, AppSetting{Key: yakSMSReplayPolicyKey, Value: raw})
+	defer tx.Rollback()
+	saved := storedYakSMSPolicy{YakSMSReplayPolicy: p}
+	if p.PreviewBody {
+		current, err := readYakSMSPolicy(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if current.PreviewBody {
+			saved.PreviewAfterID = current.previewAfterID
+		} else if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM sms_messages`).Scan(&saved.PreviewAfterID); err != nil {
+			return err
+		}
+	}
+	raw, err := json.Marshal(saved)
+	if err != nil {
+		return err
+	}
+	if err := upsertAppSetting(ctx, tx, AppSetting{Key: yakSMSReplayPolicyKey, Value: raw}); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

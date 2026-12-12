@@ -15,6 +15,8 @@ type yakSMSProbe struct {
 	extensions   map[string]string
 	online       map[string]bool
 	alerts       int
+	previews     [][3]string
+	onPreview    func() error
 	delivered    [][3]string
 	failure      error
 	alertErr     error

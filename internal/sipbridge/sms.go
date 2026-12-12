@@ -81,3 +81,20 @@ func (b *Bridge) AlertSMS(ctx context.Context) error {
 	}
 	return b.withSMS(ctx, func() error { return b.push.NotifyAlert(ctx) })
 }
+
+// PreviewSMS posts a display-only alert, never a Yak chat message. Check the
+// account again after acquiring the push settings guard, before handing any
+// content to the relay. A replacement phone must not receive a queued preview.
+func (b *Bridge) PreviewSMS(ctx context.Context, route SMSRoute, title, body string) error {
+	if b == nil || !b.push.SupportsMessage() || route.Extension == "" || route.Revision == "" {
+		return ErrSMSNotReady
+	}
+	ctx = yakpush.ContextWithSMSRevision(ctx, route.pushRevision)
+	return b.withSMS(ctx, func() error {
+		current := b.SMSRoute(route.DeviceID, route.pushRevision)
+		if current.Extension != route.Extension || current.Revision != route.Revision {
+			return ErrSMSNotReady
+		}
+		return b.push.NotifyPreview(ctx, title, body)
+	})
+}

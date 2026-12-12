@@ -3,7 +3,9 @@ package server
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
+	"unicode"
 
 	"vocat/internal/sipbridge"
 	"vocat/internal/sipbridge/endpoint"
@@ -16,6 +18,7 @@ type yakSMSRouter interface {
 	SMSRoute(deviceID, pushRevision string) sipbridge.SMSRoute
 	SendDeviceSMS(context.Context, sipbridge.SMSRoute, string, string) error
 	AlertSMS(context.Context) error
+	PreviewSMS(context.Context, sipbridge.SMSRoute, string, string) error
 }
 
 // The global APNs token identifies a phone, not a SIP account. Keep only
@@ -178,7 +181,7 @@ func (d *yakSMSDispatcher) flush(ctx context.Context, refs []store.YakSMSRef, ba
 			delete(d.stalled, ext)
 		}
 	}
-	var alertIDs []int64
+	var alerts []store.YakSMSRef
 	for i, ref := range refs {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -193,7 +196,12 @@ func (d *yakSMSDispatcher) flush(ctx context.Context, refs []store.YakSMSRef, ba
 			route = d.router.SMSRoute(ref.DeviceID, revision)
 			routes[ref.DeviceID] = route
 		}
-		if route.Extension == ref.Extension && route.Revision == ref.Revision && ref.RetryAfterNS >= 0 {
+		sameRoute := route.Extension == ref.Extension && route.Revision == ref.Revision
+		if sameRoute && ref.RetryAfterNS < 0 && !ref.Alerted {
+			alerts = append(alerts, ref)
+			continue
+		}
+		if sameRoute && ref.RetryAfterNS >= 0 {
 			fresh := i >= backlog
 			// Preserve order when a new SMS arrives during a large replay.
 			// Without a backlog, live arrivals don't consume the replay quota.
@@ -227,18 +235,22 @@ func (d *yakSMSDispatcher) flush(ctx context.Context, refs []store.YakSMSRef, ba
 					d.paused[ref.Extension] = time.Now().Add(deferred.Delay)
 				}
 				if !ref.Alerted {
-					alertIDs = append(alertIDs, ref.ID)
+					alerts = append(alerts, ref)
 				}
 				continue
 			case errors.Is(deliveryErr, endpoint.ErrMessageUnconfirmed):
-				if !ref.Alerted {
-					alertIDs = append(alertIDs, ref.ID)
-				}
 				// A new registration can recover immediately. Do not keep
 				// writing on the unresponsive connection in the meantime.
 				d.stalled[ref.Extension] = time.Now()
+				if !ref.Alerted {
+					if !d.policy.RetryUnconfirmed || ref.RetryAfterNS != 0 {
+						// Retain an alert-only reference until APNs accepts it.
+						ref.RetryAfterNS = -1
+					}
+					alerts = append(alerts, ref)
+					continue
+				}
 				if d.policy.RetryUnconfirmed && ref.RetryAfterNS == 0 {
-					// The guard was persisted before returning the error.
 					continue
 				}
 			default:
@@ -252,23 +264,109 @@ func (d *yakSMSDispatcher) flush(ctx context.Context, refs []store.YakSMSRef, ba
 		}
 		d.removeID = 0
 	}
-	if len(alertIDs) == 0 || time.Now().Before(d.nextAlert) {
+	if len(alerts) == 0 || time.Now().Before(d.nextAlert) {
 		return nil
 	}
-	// One generic lock-screen reminder per batch. A relay failure must not
-	// block delivery to registered accounts or consume a queued SMS.
-	if err := d.router.AlertSMS(yakpush.ContextWithSMSRevision(ctx, revision)); err != nil {
+	// Finish SIP delivery first. APNs cannot acknowledge or consume an SMS.
+	err := d.sendAlerts(yakpush.ContextWithSMSRevision(ctx, revision), alerts, routes)
+	if err != nil {
+		if errors.Is(err, sipbridge.ErrSMSNotReady) {
+			return nil
+		}
 		d.alertFailures++
 		d.nextAlert = time.Now().Add(smsNotificationRetryDelay(d.alertFailures))
 		return err
 	}
 	d.alertFailures = 0
-	for _, id := range alertIDs {
-		if err := db.MarkYakSMSAlerted(ctx, id); err != nil {
+	return nil
+}
+
+// Keep generic reminders coalesced. A preview represents exactly one message,
+// so checkpoint each accepted preview before posting the next one.
+func (d *yakSMSDispatcher) sendAlerts(ctx context.Context, refs []store.YakSMSRef, routes map[string]sipbridge.SMSRoute) error {
+	finish := func(ref store.YakSMSRef) error {
+		if ref.RetryAfterNS < 0 {
+			return d.s.store.RemoveYakSMS(ctx, ref.ID)
+		}
+		return d.s.store.MarkYakSMSAlerted(ctx, ref.ID)
+	}
+	var generic []store.YakSMSRef
+	var firstErr error
+	// A single rejected preview must not suppress a different account's
+	// alert. Give SIP another turn between slow batches.
+	deadline := time.Now().Add(3 * time.Second)
+	for _, ref := range refs {
+		if !d.policy.AllowsPreview(ref.ID) {
+			generic = append(generic, ref)
+			continue
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		if err := d.preview(ctx, ref, routes[ref.DeviceID]); err != nil {
+			if ctx.Err() != nil || errors.Is(err, sipbridge.ErrSMSNotReady) {
+				return err
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if err := finish(ref); err != nil {
 			return err
 		}
 	}
-	return nil
+	if len(generic) > 0 {
+		if err := d.router.AlertSMS(ctx); err != nil {
+			return err
+		}
+		for _, ref := range generic {
+			if err := finish(ref); err != nil {
+				return err
+			}
+		}
+	}
+	return firstErr
+}
+
+// Do not allow another preview to start after a successful opt-out. A
+// concurrent settings update wakes the dispatcher to reconsider unsent rows.
+func (d *yakSMSDispatcher) preview(ctx context.Context, ref store.YakSMSRef, route sipbridge.SMSRoute) error {
+	d.s.yakSMSPolicyMu.Lock()
+	defer d.s.yakSMSPolicyMu.Unlock()
+	if len(d.s.yakSMSReplayWake) > 0 {
+		return sipbridge.ErrSMSNotReady
+	}
+	msg, err := d.sourceSMS(ctx, ref)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	device, err := d.s.store.Device(ctx, ref.DeviceID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	// Never look up a different device by IMEI, or expose hardware identifiers
+	// as a fallback when a card lacks a display name.
+	label := firstNonEmpty(yakTitlePart(device.Name), "分机 "+ref.Extension)
+	sender := firstNonEmpty(yakTitlePart(msg.Peer), "未知发件人")
+	return d.router.PreviewSMS(ctx, route, label+" · "+sender, smsdecode.Preview(msg.Body))
+}
+
+func yakTitlePart(value string) string {
+	clean := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
+			return ' '
+		}
+		return r
+	}, value)
+	part := []rune(strings.Join(strings.Fields(clean), " "))
+	if len(part) > 30 {
+		return string(part[:29]) + "…"
+	}
+	return string(part)
 }
 
 func yakSMSReady(msg store.SMSMessage) bool {
@@ -279,16 +377,24 @@ func yakSMSReady(msg store.SMSMessage) bool {
 	return !voicemail
 }
 
-func (d *yakSMSDispatcher) deliver(ctx context.Context, ref store.YakSMSRef, route sipbridge.SMSRoute) error {
+func (d *yakSMSDispatcher) sourceSMS(ctx context.Context, ref store.YakSMSRef) (store.SMSMessage, error) {
 	msg, err := d.s.store.SMSMessage(ctx, ref.ID)
+	if err != nil {
+		return store.SMSMessage{}, err
+	}
+	if msg.DeviceID != ref.DeviceID || (msg.Direction != "inbound" && msg.Direction != "received") || !yakSMSReady(msg) {
+		return store.SMSMessage{}, store.ErrNotFound
+	}
+	return msg, nil
+}
+
+func (d *yakSMSDispatcher) deliver(ctx context.Context, ref store.YakSMSRef, route sipbridge.SMSRoute) error {
+	msg, err := d.sourceSMS(ctx, ref)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil
 	}
 	if err != nil {
 		return err
-	}
-	if msg.DeviceID != ref.DeviceID || (msg.Direction != "inbound" && msg.Direction != "received") || !yakSMSReady(msg) {
-		return nil
 	}
 	// Reserve the sole opt-in retry durably before the network write. After
 	// a crash an outstanding claim is consumed, never sent a third time.
@@ -325,8 +431,14 @@ func (d *yakSMSDispatcher) deliver(ctx context.Context, ref store.YakSMSRef, rou
 		d.s.logger.Warn("Yak SIP message not confirmed", "category", "sms", "sms_id", ref.ID, "unconfirmed", uncertain)
 	}
 	if uncertain {
-		if !retry && d.policy.RetryUnconfirmed {
-			if markErr := db.MarkYakSMSUnconfirmed(ctx, ref.ID, started); markErr != nil {
+		if !retry {
+			var markErr error
+			if d.policy.RetryUnconfirmed {
+				markErr = db.MarkYakSMSUnconfirmed(ctx, ref.ID, started)
+			} else if !ref.Alerted {
+				markErr = db.MarkYakSMSAlertOnly(ctx, ref.ID)
+			}
+			if markErr != nil {
 				// A persistence failure is not permission to repeat a write.
 				d.removeID = ref.ID
 				return markErr

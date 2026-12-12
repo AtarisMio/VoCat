@@ -220,3 +220,79 @@ func TestManagedRelayCannotAccidentallySendSMS(t *testing.T) {
 		t.Fatal("managed relay silently accepted SMS")
 	}
 }
+
+func TestPreviewUsesOnlyPlainAlertAndFitsRelay(t *testing.T) {
+	client, err := NewSelfHosted("https://relay.example.com", sidecarTestKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const title = "测试卡 · Example"
+	empty, _ := json.Marshal(map[string]string{"title": title, "body": ""})
+	max := 16*1024 - len(empty)
+	exact := strings.Repeat("a", max-10) + "<📮"
+	for _, body := range []string{
+		"  原始消息 📮\r\n第二行  ",
+		exact,
+		exact + "x",
+		strings.Repeat("文字📮", 5000),
+		strings.Repeat("\r\n<&>\u2028📮", 1000),
+	} {
+		observed := 0
+		client.http.Transport = testTransport(func(req *http.Request) (*http.Response, error) {
+			observed++
+			if req.Method != http.MethodPost || req.URL.String() != "https://relay.example.com/v1/alert" ||
+				req.Header.Get("Authorization") != "Bearer "+sidecarTestKey || req.Header.Get("Content-Type") != "application/json" {
+				t.Fatal("incorrect preview route or headers")
+			}
+			raw, err := io.ReadAll(req.Body)
+			var payload map[string]string
+			if err != nil || len(raw) > 16*1024 || json.Unmarshal(raw, &payload) != nil || len(payload) != 2 || payload["title"] != title {
+				t.Fatal("invalid preview request")
+			}
+			got := payload["body"]
+			full, _ := json.Marshal(map[string]string{"title": title, "body": body})
+			if len(full) <= 16*1024 {
+				if got != body {
+					t.Fatal("shortened a preview that fit")
+				}
+			} else {
+				prefix, clipped := strings.CutSuffix(got, "…")
+				if !clipped || prefix == "" || !strings.HasPrefix(body, prefix) || len(raw) < 16*1024-5 {
+					t.Fatal("did not preserve the longest complete preview prefix")
+				}
+			}
+			return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+		})
+		if err := client.NotifyPreview(t.Context(), title, body); err != nil || observed != 1 {
+			t.Fatal("preview did not submit once", err)
+		}
+	}
+}
+
+func TestPreviewFailsClosed(t *testing.T) {
+	client, err := NewSelfHosted("https://relay.example.com", sidecarTestKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	client.http.Transport = testTransport(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if req.URL.Path != "/v1/alert" {
+			t.Fatal("preview fell back to a chat message")
+		}
+		return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader("private message"))}, nil
+	})
+	for _, pair := range [][2]string{{" ", "text"}, {"title", " "}, {"title", "\xff"}, {"bad\nheader", "text"}, {strings.Repeat("a", 257), "text"}} {
+		if client.NotifyPreview(t.Context(), pair[0], pair[1]) == nil || calls != 0 {
+			t.Error("invalid preview reached the relay")
+		}
+	}
+	managed := testClient(t)
+	managed.http = client.http
+	if managed.NotifyPreview(t.Context(), "Title", "private message") == nil || calls != 0 {
+		t.Fatal("preview reached a managed relay")
+	}
+	if err := client.NotifyPreview(t.Context(), "Title", "private message"); err == nil || err.Error() != "YakPhone push relay returned HTTP 400" || calls != 1 {
+		t.Fatal("unexpected fallback or unredacted relay error")
+	}
+}

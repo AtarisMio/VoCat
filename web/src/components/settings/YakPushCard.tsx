@@ -253,11 +253,11 @@ export function YakPushCard({ sipSettings }: { sipSettings: SIPSettings | null }
                 <span>{t("短信提醒")}</span>
               </div>
             </div>
-            <p className="text-xs text-gray-500 dark:text-gray-400">{t("开启短信提醒后，每张卡收到的短信原文会通过 TLS 发给对应的分机。分机离线时只推送新短信提醒。")}</p>
+            <p className="text-xs text-gray-500 dark:text-gray-400">{t("开启短信提醒后，每张卡的短信原文会通过 TLS 投递到对应的 SIP 分机。分机离线时，手机会收到锁屏提醒。")}</p>
             {saveError ? <p role="alert" className="text-sm text-red-700 dark:text-red-300">{t(saveError)}</p> : null}
             <Button type="submit" variant="primary" loading={saving} disabled={disabled || !hasConfiguration}>{t("保存 YakPhone 推送配置")}</Button>
             <div className="space-y-2 border-t border-gray-200 pt-4 dark:border-white/10">
-              <p className="text-xs text-gray-500 dark:text-gray-400">{t("测试使用已保存的配置。接听测试电话后会播放提示音。")}</p>
+              <p className="text-xs text-gray-500 dark:text-gray-400">{t("测试使用已保存的配置。开启锁屏预览后，测试提醒会显示示例短信。接听测试电话后会播放提示音。")}</p>
               {needsTLS && status.smsEnabled && <p className="text-xs text-amber-800 dark:text-amber-300">{t("发送测试消息需要启用 SIP 分机，并将传输协议设为 TLS。")}</p>}
               <div className="flex flex-wrap items-center gap-2">
                 {targets.length > 0 && (

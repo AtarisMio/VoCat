@@ -13,10 +13,10 @@ const limits = [
   { key: "batchSize", label: "每批条数", max: 50 },
 ] as const;
 const defaults = {
-  autoReplay: true, retryUnconfirmed: false, retentionDays: 7, perDeviceLimit: 200, pollSeconds: 2, batchSize: 8,
+  autoReplay: true, previewBody: false, retryUnconfirmed: false, retentionDays: 7, perDeviceLimit: 200, pollSeconds: 2, batchSize: 8,
 };
-type Settings = typeof defaults & { pendingCount: number };
-type Draft = { autoReplay: boolean; retryUnconfirmed: boolean } & Record<typeof limits[number]["key"], number | "">;
+type Settings = Omit<typeof defaults, "previewBody"> & { pendingCount: number; previewBody?: boolean };
+type Draft = Pick<Settings, "autoReplay" | "retryUnconfirmed" | "previewBody"> & Record<typeof limits[number]["key"], number | "">;
 
 function inRange(value: number | "", max: number) {
   return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= max;
@@ -32,6 +32,9 @@ export function YakReplaySettings() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const values = draft ?? saved;
+  // Older servers reject additional settings, even when restoring defaults.
+  const supportsPreview = typeof saved?.previewBody === "boolean";
+  const previewBody = values?.previewBody ?? saved?.previewBody ?? defaults.previewBody;
   const valid = values && limits.every(({ key, max }) => inRange(values[key], max));
   const reducing = saved && draft && valid &&
     (Number(draft.retentionDays) < saved.retentionDays || Number(draft.perDeviceLimit) < saved.perDeviceLimit);
@@ -72,7 +75,10 @@ export function YakReplaySettings() {
     try {
       const result = await api<Settings>(endpoint, {
         method: "PUT",
-        body: { autoReplay, retentionDays, perDeviceLimit, pollSeconds, batchSize, retryUnconfirmed },
+        body: {
+          autoReplay, retentionDays, perDeviceLimit, pollSeconds, batchSize, retryUnconfirmed,
+          ...(supportsPreview ? { previewBody } : {}),
+        },
       });
       setSaved(result);
       setDraft(null);
@@ -110,6 +116,16 @@ export function YakReplaySettings() {
             <Switch checked={values.autoReplay} ariaLabel={t("自动补发")} disabled={saving}
               onChange={autoReplay => edit({ ...values, autoReplay })} />
           </div>
+          {supportsPreview && (
+            <div className="flex items-start justify-between gap-4">
+              <div className="space-y-1">
+                <p className="font-medium">{t("锁屏预览短信正文")}</p>
+                <p className="text-xs leading-5 text-gray-500 dark:text-gray-400">{t("开启后，VoCat 会将收件卡名、发件人和短信正文（含验证码）发给 Apple 推送服务（APNs），这些内容不使用 push_secret 加密。锁屏显示取决于 iOS 通知预览设置。")}</p>
+              </div>
+              <Switch checked={previewBody} ariaLabel={t("锁屏预览短信正文")} disabled={saving}
+                onChange={previewBody => edit({ ...values, previewBody })} />
+            </div>
+          )}
           <div className="space-y-2">
             <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
               {limits.map(({ key, label, max }) => (

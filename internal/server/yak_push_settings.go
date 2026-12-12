@@ -13,6 +13,7 @@ import (
 
 type yakPushTester interface {
 	TestMessage(context.Context) error
+	TestPreview(context.Context) error
 	TestExtensionMessage(context.Context, string) error
 	TestCall(context.Context) error
 }
@@ -77,7 +78,18 @@ func (s *Server) handleYakPushTest(w http.ResponseWriter, r *http.Request) {
 	if request.Kind == "message" && request.Extension != "" {
 		err = s.yakPushTester.TestExtensionMessage(r.Context(), request.Extension)
 	} else if request.Kind == "message" {
-		err = s.yakPushTester.TestMessage(r.Context())
+		test := s.yakPushTester.TestMessage
+		if s.store != nil {
+			policy, readErr := s.store.YakSMSReplayPolicy(r.Context())
+			if readErr != nil {
+				s.writeStoreError(w, readErr)
+				return
+			}
+			if policy.PreviewBody {
+				test = s.yakPushTester.TestPreview
+			}
+		}
+		err = test(r.Context())
 	} else if request.Extension != "" {
 		tester, ok := s.yakPushTester.(interface {
 			TestExtension(context.Context, string) error

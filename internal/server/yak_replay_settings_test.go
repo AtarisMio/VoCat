@@ -100,12 +100,12 @@ func TestYakReplaySettingsRoundTrip(t *testing.T) {
 		resp := requestYakReplay(t, s, req, 200, "")
 		data, ok := decodeSettingsResponse(t, resp)["data"].(map[string]any)
 		if !ok || !maps.Equal(data, want) {
-			t.Fatal("replay response does not match the six settings and current pending count")
+			t.Fatal("replay response does not match the settings and current pending count")
 		}
 	}
 	check("GET", "", map[string]any{
 		"auto_replay": true, "retention_days": 7.0, "per_device_limit": 200.0,
-		"poll_seconds": 2.0, "batch_size": 8.0, "retry_unconfirmed": false, "pending_count": 0.0,
+		"poll_seconds": 2.0, "batch_size": 8.0, "retry_unconfirmed": false, "pending_count": 0.0, "preview_body": false,
 	})
 	msg, err := s.store.SaveSMSMessage(t.Context(), store.SMSMessage{
 		DeviceID: "private-device", Direction: "inbound", Peer: "12345", Body: "private-sms",
@@ -120,9 +120,15 @@ func TestYakReplaySettingsRoundTrip(t *testing.T) {
 	}
 	want := map[string]any{
 		"auto_replay": false, "retention_days": 90.0, "per_device_limit": 2000.0,
-		"poll_seconds": 300.0, "batch_size": 50.0, "retry_unconfirmed": true, "pending_count": 1.0,
+		"poll_seconds": 300.0, "batch_size": 50.0, "retry_unconfirmed": true, "pending_count": 1.0, "preview_body": false,
 	}
 	check("PUT", replayUpdate, want)
+	want["preview_body"] = true
+	check("PUT", `{"preview_body":true,`+replayUpdate[1:], want)
+	check("GET", "", want)
+	check("PUT", replayUpdate, want)
+	want["preview_body"] = false
+	check("PUT", `{"preview_body":false,`+replayUpdate[1:], want)
 	check("GET", "", want)
 }
 
@@ -137,6 +143,10 @@ func TestYakReplaySettingsRejectPartialOrUnsafeWrites(t *testing.T) {
 		strings.Replace(replayUpdate, "auto_replay", "AUTO_REPLAY", 1),
 		`{"auto_replay":true,` + replayUpdate[1:],
 		`{"pending_count":1,` + replayUpdate[1:],
+		`{"preview_body":null,` + replayUpdate[1:],
+		`{"preview_body":true,"preview_body":false,` + replayUpdate[1:],
+		`{"preview_body":"true",` + replayUpdate[1:],
+		`{"preview_after_id":0,` + replayUpdate[1:],
 		`{"push_secret":"private-sms",` + replayUpdate[1:],
 	} {
 		reject(body)

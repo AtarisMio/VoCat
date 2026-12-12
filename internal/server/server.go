@@ -97,6 +97,7 @@ type Server struct {
 	yakPushSettings     *yakpush.Settings
 	yakPushTester       yakPushTester
 	yakSMSReplayWake    chan struct{}
+	yakSMSPolicyMu      sync.Mutex // Serialize preview opt-out with in-flight alert writes.
 	cellularSIPMu       sync.Mutex
 	cellularSIPRings    map[string]cellularSIPRing
 	handler             http.Handler

@@ -1,5 +1,97 @@
+diff --git a/go/internal/push/native_alert.go b/go/internal/push/native_alert.go
+new file mode 100644
+index 0000000..ccadb10
+--- /dev/null
++++ b/go/internal/push/native_alert.go
+@@ -0,0 +1,86 @@
++package push
++
++import (
++	"bytes"
++	"encoding/json"
++	"errors"
++	"strings"
++	"unicode/utf8"
++)
++
++type nativeAlert struct {
++	Title string `json:"title"`
++	Body  string `json:"body"`
++}
++
++// Accept the original {} reminder or both preview fields, exactly once.
++// decodeRequest checks the content type, request size and single JSON value.
++func (a *nativeAlert) UnmarshalJSON(data []byte) error {
++	invalid := errors.New("expected {} or a title and body")
++	d := json.NewDecoder(bytes.NewReader(data))
++	if tok, err := d.Token(); err != nil || tok != json.Delim('{') || !utf8.Valid(data) {
++		return invalid
++	}
++	if !d.More() {
++		*a = nativeAlert{Title: "VoCat", Body: "收到新短信，请打开 Yak 查看。"}
++		return nil
++	}
++	fields := map[string]*string{"title": &a.Title, "body": &a.Body}
++	for d.More() {
++		key, err := d.Token()
++		name, ok := key.(string)
++		if err != nil || !ok || fields[name] == nil {
++			return invalid
++		}
++		text, err := d.Token()
++		value, ok := text.(string)
++		if err != nil || !ok || strings.TrimSpace(value) == "" {
++			return invalid
++		}
++		*fields[name] = value
++		delete(fields, name)
++	}
++	if len(fields) != 0 {
++		return invalid
++	}
++	return nil
++}
++
++// Native notifications carry no Yak message envelope. Only SIP delivers
++// the complete SMS to a conversation on its receiving account.
++func (a nativeAlert) payload() ([]byte, error) {
++	const ellipsis = "…"
++	if len(a.Title) > 256 {
++		end := 256 - len(ellipsis)
++		for !utf8.RuneStart(a.Title[end]) {
++			end--
++		}
++		a.Title = a.Title[:end] + ellipsis
++	}
++	encode := func() ([]byte, error) {
++		return json.Marshal(map[string]any{"aps": map[string]any{"alert": a, "sound": "default"}})
++	}
++	data, err := encode()
++	if err != nil || len(data) <= 4096 {
++		return data, err
++	}
++	// Search by rune prefix but measure the full escaped JSON. Even a
++	// maximally escaped title leaves ample space for the ellipsis.
++	text := []rune(a.Body)
++	lo, hi := 0, len(text)
++	for lo+1 < hi {
++		mid := (lo + hi) / 2
++		a.Body = string(text[:mid]) + ellipsis
++		data, err = encode()
++		if err != nil {
++			return nil, err
++		}
++		if len(data) > 4096 {
++			hi = mid
++		} else {
++			lo = mid
++		}
++	}
++	a.Body = string(text[:lo]) + ellipsis
++	return encode()
++}
 diff --git a/go/internal/push/server.go b/go/internal/push/server.go
-index 3e6cd1c..fe2079d 100644
+index 3e6cd1c..cece63c 100644
 --- a/go/internal/push/server.go
 +++ b/go/internal/push/server.go
 @@ -148,7 +148,7 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -11,7 +103,7 @@ index 3e6cd1c..fe2079d 100644
  		apiError(w, http.StatusNotFound, "endpoint not found", "request")
  		return
  	}
-@@ -188,11 +188,24 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+@@ -188,11 +188,18 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
  		if err == nil {
  			encoded, err = encodeCall(c, body)
  		}
@@ -22,28 +114,40 @@ index 3e6cd1c..fe2079d 100644
 +		apiError(w, http.StatusServiceUnavailable, "message target is not configured", "configuration")
 +		return
 +	} else if r.URL.Path == "/v1/alert" {
-+		// DisallowUnknownFields rejects all fields. A pointer also distinguishes null from {}.
-+		var input *struct{}
++		var input nativeAlert
 +		if !decodeRequest(w, r, &input) {
-+			return
-+		}
-+		if input == nil {
-+			apiError(w, http.StatusBadRequest, "empty JSON object required", "request")
  			return
  		}
 +		c = *s.message
 +		pushType = "alert"
-+		// No Yak message envelope: the account-specific content travels over SIP.
-+		encoded = []byte(`{"aps":{"alert":{"title":"VoCat","body":"收到新短信，请打开 Yak 查看。"},"sound":"default"}}`)
++		encoded, err = input.payload()
 +	} else {
  		var input messageRequest
  		if !decodeRequest(w, r, &input) {
  			return
+@@ -227,6 +234,17 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	var output bytes.Buffer
+ 	err = sendAuthorized(r.Context(), c, encoded, pushType, jwt, &output, s.client)
+ 	var result APNsResult
++	if r.URL.Path == "/v1/alert" {
++		// Never reflect upstream diagnostics that might contain preview text.
++		if json.Unmarshal(output.Bytes(), &result) != nil || result.Status < 200 || result.Status >= 600 {
++			apiError(w, http.StatusBadGateway, "alert delivery failed", "apns")
++			return
++		}
++		w.Header().Set("Content-Type", "application/json")
++		w.WriteHeader(result.Status)
++		_ = json.NewEncoder(w).Encode(map[string]int{"status": result.Status})
++		return
++	}
+ 	if json.Unmarshal(output.Bytes(), &result) == nil && result.Status >= 200 && result.Status < 600 {
+ 		w.Header().Set("Content-Type", "application/json")
+ 		w.WriteHeader(result.Status)
 diff --git a/go/internal/push/server_test.go b/go/internal/push/server_test.go
-index bf630f3..3837861 100644
+index bf630f3..50b0400 100644
 --- a/go/internal/push/server_test.go
 +++ b/go/internal/push/server_test.go
-@@ -212,3 +212,71 @@ func TestAPNsHTTP2ConnectionReuse(t *testing.T) {
+@@ -212,3 +212,161 @@ func TestAPNsHTTP2ConnectionReuse(t *testing.T) {
  		t.Fatal("APNs TLS connection was not reused", connections.Load())
  	}
  }
@@ -100,9 +204,16 @@ index bf630f3..3837861 100644
 +			t.Fatalf("got %d, want %d", out.Code, tc.want)
 +		}
 +	}
-+	for _, body := range []string{"", "null", "[]", "{}{}", `{"body":"private"}`, `{"sender_uri":null}`} {
++	for _, body := range []string{
++		"", "null", "[]", "{}{}", `{"body":"private"}`, `{"sender_uri":null}`, `{"title":"t"}`,
++		`{"title":null,"body":"b"}`, `{"title":"t","body":3}`, `{"title":" ","body":"b"}`,
++		`{"title":"t","body":"\t"}`, `{"title":"t","body":"a","body":"b"}`,
++		`{"title":"t","body":"b","message_body":"b"}`, `{"Title":"t","body":"b"}`,
++		`{"title":"t","body":"` + string([]byte{0xff}) + `"}`,
++		`{"title":"t","body":"` + strings.Repeat("x", 16*1024) + `"}`,
++	} {
 +		if got := requestService(s, path, body).Code; got != 400 {
-+			t.Errorf("body %q: got %d, want 400", body, got)
++			t.Errorf("invalid request: got %d, want 400", got)
 +		}
 +	}
 +	s.slots = make(chan struct{})
@@ -113,5 +224,88 @@ index bf630f3..3837861 100644
 +	s.message = nil
 +	if got := requestService(s, path, "{}").Code; got != 503 {
 +		t.Errorf("missing alert target: got %d, want 503", got)
++	}
++}
++
++func TestVoCatAlertPreview(t *testing.T) {
++	s := testService(t)
++	s.message.EncryptPayload = true
++	s.message.Message.Body = "unused"
++	var payload []byte
++	calls := 0
++	s.client.Transport = testTransport(func(r *http.Request) (*http.Response, error) {
++		calls++
++		if r.Header.Get("apns-push-type") != "alert" || r.Header.Get("apns-collapse-id") != "" {
++			t.Fatal("expected an independent native alert")
++		}
++		var err error
++		payload, err = io.ReadAll(r.Body)
++		if err != nil || len(payload) > 4096 {
++			t.Fatal("invalid APNs payload size")
++		}
++		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
++	})
++	send := func(title, body string) (string, string) {
++		t.Helper()
++		input, err := json.Marshal(map[string]string{"title": title, "body": body})
++		if err != nil || len(input) > 16*1024 {
++			t.Fatal("invalid test input")
++		}
++		before := calls
++		result := requestService(s, "/v1/alert", string(input))
++		if result.Code != 200 || calls != before+1 || strings.Contains(result.Body.String(), body) {
++			t.Fatalf("unexpected response %d, APNs requests %d", result.Code, calls-before)
++		}
++		var out struct {
++			APS struct {
++				Alert struct {
++					Title string `json:"title"`
++					Body  string `json:"body"`
++				} `json:"alert"`
++				Sound string `json:"sound"`
++			} `json:"aps"`
++		}
++		// Reject Yak message fields and metadata such as mutable-content.
++		decoder := json.NewDecoder(bytes.NewReader(payload))
++		decoder.DisallowUnknownFields()
++		if decoder.Decode(&out) != nil || out.APS.Sound != "default" {
++			t.Fatal("expected only a native alert and sound")
++		}
++		return out.APS.Alert.Title, out.APS.Alert.Body
++	}
++	const body = "正文 <&> 🎈\n\"quote\""
++	for _, title := range []string{"卡 A · Alice", "卡 B · Alice"} {
++		if gotTitle, gotBody := send(title, body); gotTitle != title || gotBody != body {
++			t.Fatal("title or body changed between accounts")
++		}
++	}
++	const short = "test"
++	send(short, "x")
++	exact := strings.Repeat("a", 4096-len(payload)+1)
++	if _, got := send(short, exact); got != exact || len(payload) != 4096 {
++		t.Fatal("exactly fitting body should not be truncated")
++	}
++	for _, text := range []string{exact + "a", strings.Repeat("中文🎈", 1200), strings.Repeat("<&", 1300), strings.Repeat("\n\"\\", 2500)} {
++		_, got := send(short, text)
++		if !strings.HasSuffix(got, "…") || !strings.HasPrefix(text, strings.TrimSuffix(got, "…")) || len(payload) < 4091 {
++			t.Fatal("body not truncated at the last fitting Unicode character")
++		}
++	}
++	title := strings.Repeat("📩", 100)
++	gotTitle, gotBody := send(title, body)
++	if gotTitle != strings.Repeat("📩", 63)+"…" || gotBody != body {
++		t.Fatal("long title displaced body")
++	}
++}
++
++func TestVoCatAlertHidesUpstreamDiagnostics(t *testing.T) {
++	s := testService(t)
++	const preview = `{"title":"example preview","body":"example body"}`
++	s.client.Transport = testTransport(func(*http.Request) (*http.Response, error) {
++		return &http.Response{StatusCode: 410, Header: http.Header{"Apns-Id": {"example preview"}}, Body: io.NopCloser(strings.NewReader(`{"reason":"example body"}`))}, nil
++	})
++	result := requestService(s, "/v1/alert", preview)
++	if result.Code != 410 || strings.Contains(result.Body.String(), "example") {
++		t.Fatal("status lost or response reflected private content")
 +	}
 +}

@@ -24,11 +24,23 @@ func (s *Server) handleYakReplaySettings(w http.ResponseWriter, r *http.Request)
 	}
 
 	ctx := r.Context()
-	var policy store.YakSMSReplayPolicy
+	var raw json.RawMessage
 	if r.Method == http.MethodPut {
-		var raw json.RawMessage
-		if s.decodeJSON(w, r, &raw) != nil || !decodeYakReplayPolicy(raw, &policy) {
-			writeError(w, http.StatusBadRequest, "invalid_yak_replay_settings", "provide all six YakPhone replay settings with valid values")
+		if s.decodeJSON(w, r, &raw) != nil {
+			writeError(w, http.StatusBadRequest, "invalid_yak_replay_settings", "invalid YakPhone replay settings")
+			return
+		}
+		s.yakSMSPolicyMu.Lock()
+		defer s.yakSMSPolicyMu.Unlock()
+	}
+	policy, err := s.store.YakSMSReplayPolicy(ctx)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if r.Method == http.MethodPut {
+		if !decodeYakReplayPolicy(raw, &policy) {
+			writeError(w, http.StatusBadRequest, "invalid_yak_replay_settings", "invalid YakPhone replay settings")
 			return
 		}
 		if err := s.store.SaveYakSMSReplayPolicy(ctx, policy); err != nil {
@@ -36,15 +48,7 @@ func (s *Server) handleYakReplaySettings(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		s.wakeYakSMSReplay()
-	} else {
-		var err error
-		policy, err = s.store.YakSMSReplayPolicy(ctx)
-		if err != nil {
-			s.writeStoreError(w, err)
-			return
-		}
 	}
-
 	pending, err := s.store.YakSMSPendingCount(ctx)
 	if err != nil {
 		s.writeStoreError(w, err)
@@ -66,6 +70,9 @@ func decodeYakReplayPolicy(raw json.RawMessage, policy *store.YakSMSReplayPolicy
 		return false
 	}
 	var autoReplay, retryUnconfirmed *bool
+	// A pre-preview client may omit this field. Preserve the saved choice.
+	preview := &policy.PreviewBody
+	policy.RetentionDays, policy.PerDeviceLimit, policy.PollSeconds, policy.BatchSize = 0, 0, 0, 0
 	fields := map[string]any{
 		"auto_replay":       &autoReplay,
 		"retention_days":    &policy.RetentionDays,
@@ -73,6 +80,7 @@ func decodeYakReplayPolicy(raw json.RawMessage, policy *store.YakSMSReplayPolicy
 		"poll_seconds":      &policy.PollSeconds,
 		"batch_size":        &policy.BatchSize,
 		"retry_unconfirmed": &retryUnconfirmed,
+		"preview_body":      &preview,
 	}
 	for dec.More() {
 		key, err := dec.Token()
@@ -82,9 +90,10 @@ func decodeYakReplayPolicy(raw json.RawMessage, policy *store.YakSMSReplayPolicy
 		}
 		delete(fields, name)
 	}
-	if len(fields) != 0 || autoReplay == nil || retryUnconfirmed == nil {
+	delete(fields, "preview_body")
+	if len(fields) != 0 || autoReplay == nil || retryUnconfirmed == nil || preview == nil {
 		return false
 	}
-	policy.AutoReplay, policy.RetryUnconfirmed = *autoReplay, *retryUnconfirmed
+	policy.AutoReplay, policy.RetryUnconfirmed, policy.PreviewBody = *autoReplay, *retryUnconfirmed, *preview
 	return policy.Valid()
 }

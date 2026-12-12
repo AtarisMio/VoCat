@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -122,6 +123,43 @@ func (c *Client) NotifyAlert(ctx context.Context) error {
 		return errors.New("Yak SMS alerts require the self-hosted relay")
 	}
 	return c.post(ctx, c.origin+"/v1/alert", struct{}{})
+}
+
+// NotifyPreview uses only the relay's display-only endpoint. In particular,
+// rejection by an older relay must not create a chat on the default account.
+func (c *Client) NotifyPreview(ctx context.Context, title, body string) error {
+	if !c.SupportsMessage() {
+		return errors.New("Yak SMS previews require the self-hosted relay")
+	}
+	if len(title) > 256 || !utf8.ValidString(title) || strings.TrimSpace(title) == "" ||
+		strings.IndexFunc(title, unicode.IsControl) >= 0 || !utf8.ValidString(body) || strings.TrimSpace(body) == "" {
+		return errors.New("invalid Yak SMS preview")
+	}
+	preview := struct {
+		Title string `json:"title"`
+		Body  string `json:"body"`
+	}{title, body}
+
+	// Bound the relay request as encoded, including escaped characters. The
+	// relay independently fits its smaller APNs envelope. SIP keeps the full text.
+	const limit = 16 << 10
+	fits := func() bool {
+		raw, _ := json.Marshal(preview)
+		return len(raw) <= limit
+	}
+	if len(body) > limit || !fits() {
+		end := min(len(body), limit)
+		for end < len(body) && !utf8.RuneStart(body[end]) {
+			end--
+		}
+		runes := []rune(body[:end])
+		n := sort.Search(len(runes), func(i int) bool {
+			preview.Body = string(runes[:i+1]) + "…"
+			return !fits()
+		})
+		preview.Body = string(runes[:n]) + "…"
+	}
+	return c.post(ctx, c.origin+"/v1/alert", preview)
 }
 
 // NotifyMessage delivers a message through the opt-in self-hosted service.

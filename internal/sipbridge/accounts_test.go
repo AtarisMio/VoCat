@@ -240,3 +240,45 @@ func TestMissingEnabledDeviceCannotAcceptRegistrations(t *testing.T) {
 		t.Fatal("enabled orphaned account", err)
 	}
 }
+
+func TestYakSMSPreviewRejectsStaleRoute(t *testing.T) {
+	_, b, u := accountsFixture(t)
+	if _, err := b.Apply(u); err != nil {
+		t.Fatal(err)
+	}
+	b.listener.service.Close()
+	b.listener.current.Transport = "tls"
+	calls := make(chan bool, 10)
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]string
+		calls <- r.URL.Path == "/v1/alert" && json.NewDecoder(r.Body).Decode(&payload) == nil && len(payload) == 2 && payload["title"] == "Card A" && payload["body"] == "Body"
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(relay.Close)
+	client, err := yakpush.NewSelfHosted(relay.URL, rand.Text()+rand.Text())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.push = client
+	route := b.SMSRoute("cell-a", "environment")
+	send := func(route SMSRoute) error {
+		return b.PreviewSMS(t.Context(), route, "Card A", "Body")
+	}
+	if err := send(route); err != nil || len(calls) != 1 || !<-calls {
+		t.Fatal("valid preview did not reach ordinary alert endpoint", err)
+	}
+	stale := route
+	stale.Extension = "1003"
+	if send(stale) != ErrSMSNotReady || send(SMSRoute{}) != ErrSMSNotReady {
+		t.Fatal("submitted missing or wrong extension")
+	}
+	stale = route
+	stale.DeviceID = "cell-b"
+	if send(stale) != ErrSMSNotReady {
+		t.Fatal("submitted wrong device")
+	}
+	b.listener.current.AdditionalExtensions[0].Verifier = rand.Text()
+	if send(route) != ErrSMSNotReady || len(calls) != 0 {
+		t.Fatal("stale previews reached the relay")
+	}
+}

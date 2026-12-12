@@ -2,7 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 
 const routePath = "/api/settings/yak-push";
 const replayDefaults = {
-  auto_replay: true, retry_unconfirmed: false, retention_days: 7, per_device_limit: 200, poll_seconds: 2, batch_size: 8,
+  auto_replay: true, preview_body: false, retry_unconfirmed: false, retention_days: 7, per_device_limit: 200, poll_seconds: 2, batch_size: 8,
 };
 const fixtureConfig = JSON.stringify({ token: "fixture-call-token", alert_token: "fixture-sms-token", push_secret: "fixture-encryption-key" }, null, 2);
 const maskedConfig = {
@@ -199,7 +199,7 @@ test("saves offline SMS replay separately and refreshes the pending count withou
   await save.click();
   await expect(form.getByText("补发设置已保存。")).toBeVisible();
   expect(replaySaves).toEqual([{
-    auto_replay: false, retry_unconfirmed: true, retention_days: 3, per_device_limit: 100, poll_seconds: 10, batch_size: 4,
+    auto_replay: false, preview_body: false, retry_unconfirmed: true, retention_days: 3, per_device_limit: 100, poll_seconds: 10, batch_size: 4,
   }]);
   await form.getByRole("button", { name: "恢复默认" }).click();
   await expect(days).toHaveValue("7");
@@ -210,6 +210,44 @@ test("saves offline SMS replay separately and refreshes the pending count withou
   await expect.poll(() => replaySaves[1]).toEqual(replayDefaults);
   await expect(config).toHaveValue(fixtureConfig);
   expect(saves).toEqual([]);
+});
+
+test("opts in to lock screen SMS previews without sending a test or replacing credentials", async ({ page }) => {
+  const { replaySaves, saves, tests } = await mockSettings(page);
+  await page.goto("/settings");
+  const form = page.getByRole("form", { name: "离线短信补发" });
+  const preview = form.getByRole("switch", { name: "锁屏预览短信正文" });
+  const save = form.getByRole("button", { name: "保存补发设置" });
+  await expect(preview).not.toBeChecked();
+  await expect(form.getByText(/验证码.*APNs.*push_secret/)).toBeVisible();
+  await preview.click();
+  await expect(preview).toBeChecked();
+  await form.getByRole("button", { name: "刷新待发数" }).click();
+  await save.click();
+  await expect(form.getByText("补发设置已保存。")).toBeVisible();
+  expect(replaySaves).toEqual([{ ...replayDefaults, preview_body: true }]);
+  await page.reload();
+  await expect(preview).toBeChecked();
+  await form.getByRole("button", { name: "恢复默认" }).click();
+  await expect(preview).not.toBeChecked();
+  await save.click();
+  await expect.poll(() => replaySaves[1]).toEqual(replayDefaults);
+  expect(saves).toEqual([]);
+  expect(tests).toEqual([]);
+});
+
+test("omits the preview option on servers that only understand the original six settings", async ({ page }) => {
+  const { replay, replaySaves } = await mockSettings(page);
+  Reflect.deleteProperty(replay, "preview_body");
+  await page.goto("/settings");
+  const form = page.getByRole("form", { name: "离线短信补发" });
+  await expect(form.getByText("待发 12 条")).toBeVisible();
+  await form.getByRole("button", { name: "恢复默认" }).click();
+  await expect(form.getByRole("switch", { name: "锁屏预览短信正文" })).toHaveCount(0);
+  await form.getByRole("button", { name: "保存补发设置" }).click();
+  await expect(form.getByText("补发设置已保存。")).toBeVisible();
+  const { preview_body: _preview, ...legacy } = replayDefaults;
+  expect(replaySaves).toEqual([legacy]);
 });
 
 test("checks replay limits and fits a narrow phone screen", async ({ page }, testInfo) => {

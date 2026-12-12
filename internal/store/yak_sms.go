@@ -17,7 +17,7 @@ type YakSMSRef struct {
 	Revision  string
 	Alerted   bool
 	// Unix nanoseconds of the first unconfirmed attempt. A retry is only
-	// eligible on a newer registration. Zero means new, -1 already claimed.
+	// eligible on a newer registration. Zero means new, -1 forbids any further SIP write.
 	RetryAfterNS int64
 }
 
@@ -148,6 +148,16 @@ func (s *Store) MarkYakSMSUnconfirmed(ctx context.Context, id, afterNS int64) er
 	if afterNS <= 0 {
 		return errors.New("invalid Yak SMS attempt timestamp")
 	}
+	return s.recordYakSMSAttempt(ctx, id, afterNS)
+}
+
+// A missing SIP receipt need not lose the alert during an APNs outage.
+// The consumed retry marker prevents another SIP write even after restart.
+func (s *Store) MarkYakSMSAlertOnly(ctx context.Context, id int64) error {
+	return s.recordYakSMSAttempt(ctx, id, -1)
+}
+
+func (s *Store) recordYakSMSAttempt(ctx context.Context, id, afterNS int64) error {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO yak_sms_unconfirmed (sms_id,retry_after_ns)
 		SELECT sms_id, ? FROM yak_sms_queue WHERE sms_id = ?

@@ -32,3 +32,13 @@ func (b *Bridge) TestExtensionMessage(ctx context.Context, extension string) err
 	}
 	return b.SendDeviceSMS(ctx, route, "vocat-test", "这是一条由 VoCat 发送的 YakPhone 测试消息。")
 }
+
+// TestPreview exercises only the display path. There is no SMS or SIP write.
+func (b *Bridge) TestPreview(ctx context.Context) error {
+	if b == nil || b.pushSettings == nil || !b.push.SupportsMessage() {
+		return ErrSMSNotReady
+	}
+	return b.withSMS(ctx, func() error {
+		return b.push.NotifyPreview(ctx, "VoCat · 短信预览测试", "这是一条测试短信，仅用于检查锁屏预览。")
+	})
+}
