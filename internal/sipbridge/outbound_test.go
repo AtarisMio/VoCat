@@ -150,6 +150,15 @@ func TestHandsetDialsOnlyEnabledDeviceAfterNegotiation(t *testing.T) {
 		t.Fatal("dialed while busy")
 	}
 	b.busy = false
+	unacknowledged := invite
+	unacknowledged.Answer = func([]byte) (<-chan struct{}, func(), error) {
+		return nil, nil, context.DeadlineExceeded
+	}
+	b.onInvite(ctx, unacknowledged)
+	if call.hungUp != 1 || !channelClosed(call.closed) || b.busy || ctx.Err() != nil {
+		t.Fatal("missing ACK did not release the cellular call while the SIP transaction remained active")
+	}
+	call = &testCellularCall{testIMS: &testIMS{state: "active", media: newTestPCM()}, closed: make(chan struct{})}
 	b.onInvite(ctx, invite)
 	if status != 200 || dialed != "cell-b/55555" || !hungUp || !channelClosed(call.closed) || b.busy || ctx.Err() != nil {
 		t.Fatalf("dial was not routed and released: %d %q", status, dialed)

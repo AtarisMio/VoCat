@@ -95,18 +95,13 @@ func (e *Endpoint) Dial(ctx context.Context, binding Binding, caller string, off
 		caller = "anonymous"
 	}
 
-	req := sip.NewRequest(sip.INVITE, e.remoteURI(binding.peer, binding.user))
+	req := sip.NewRequest(sip.INVITE, e.remoteURI(binding.peer, binding.user, binding.sipTLS))
 	e.addressRequest(req, binding.peer)
 	from := &sip.FromHeader{Address: e.localURI(caller)}
 	from.Params.Add("tag", sip.GenerateTagN(24))
 	req.AppendHeader(from)
 	req.AppendHeader(&sip.ToHeader{Address: e.localURI(binding.extension)})
-	contact := &sip.ContactHeader{Address: e.localURI(binding.extension)}
-	contact.Address.Port = int(e.address.Port())
-	if e.Secure() {
-		contact.Address.Scheme = "sips"
-	}
-	req.AppendHeader(contact)
+	req.AppendHeader(e.dialogContact(binding.extension, binding.sipTLS))
 	contentType := sip.ContentTypeHeader("application/sdp")
 	req.AppendHeader(&contentType)
 	req.SetBody(slices.Clone(offer))
@@ -215,7 +210,7 @@ func (e *Endpoint) acceptInvite(tx sip.ClientTransaction, invite *sip.Request, r
 func (e *Endpoint) dialogRequest(method sip.RequestMethod, peer netip.AddrPort, user string, invite *sip.Request, to *sip.ToHeader, sequence uint32) *sip.Request {
 	// Always use the registered transport address. A Contact or
 	// Record-Route supplied by the handset cannot change where requests are sent.
-	req := sip.NewRequest(method, e.remoteURI(peer, user))
+	req := sip.NewRequest(method, e.remoteURI(peer, user, e.sipOverTLS(invite)))
 	e.addressRequest(req, peer)
 	req.AppendHeader(sip.HeaderClone(invite.From()))
 	req.AppendHeader(sip.HeaderClone(to))

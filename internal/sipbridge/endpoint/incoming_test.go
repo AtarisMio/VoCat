@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"vocat/internal/sipbridge/media"
+
+	"github.com/emiago/sipgo/sip"
 )
 
 const dialURI = "sip:5550100@127.0.0.1"
@@ -31,7 +33,16 @@ func (p *sharedHandset) requestSDP(method, ext, to, auth string, seq int, offer 
 	if method == "CANCEL" {
 		branch = "INVITE"
 	}
-	p.send(fmt.Sprintf("%s %s SIP/2.0\r\nVia: SIP/2.0/TLS %s;branch=z9hG4bK-%s-%d;rport\r\nFrom: <sip:%s@127.0.0.1>;tag=inbound-phone\r\nTo: %s\r\nCall-ID: handset-call\r\nCSeq: %d %s\r\nContact: <sips:shared-phone@example.invalid:5061>\r\n%s%sContent-Length: %d\r\n\r\n%s", method, dialURI, p.conn.LocalAddr(), branch, seq, ext, to, seq, method, auth, ct, len(body), body))
+	p.sendRequest(method, dialURI, ext, to, seq, branch, auth, ct, body)
+}
+
+func (p *sharedHandset) sendRequest(method, target, ext, to string, seq int, branch, auth, ct, body string) {
+	p.t.Helper()
+	contact := "sips:shared-phone@example.invalid:5061"
+	if p.sipTLS {
+		contact = "sip:shared-phone@example.invalid:5061;transport=tls"
+	}
+	p.send(fmt.Sprintf("%s %s SIP/2.0\r\nVia: SIP/2.0/TLS %s;branch=z9hG4bK-%s-%d;rport\r\nFrom: <sip:%s@127.0.0.1>;tag=inbound-phone\r\nTo: %s\r\nCall-ID: handset-call\r\nCSeq: %d %s\r\nContact: <%s>\r\n%s%sContent-Length: %d\r\n\r\n%s", method, target, p.conn.LocalAddr(), branch, seq, ext, to, seq, method, contact, auth, ct, len(body), body))
 }
 
 func (p *sharedHandset) inviteChallenge(seq int) string {
@@ -242,6 +253,7 @@ func TestHandsetMutualTLSAndSRTP(t *testing.T) {
 			return
 		}
 		defer bridge.Close()
+		invite.Ringing()
 		answer, err := bridge.Answer(invite.SDP)
 		if err != nil {
 			t.Error(err)
@@ -270,22 +282,33 @@ func TestHandsetMutualTLSAndSRTP(t *testing.T) {
 	}
 	defer e.Close()
 	p := sharedPhone(t, e, client)
+	p.sipTLS = true
+	offer := strings.Replace(string(phone.Offer()), "RTP/SAVP", "RTP/AVP", 1)
 	p.bind("1001", testPassword, false)
 	p.bind("1002", secondPass, false)
-	p.requestSDP("INVITE", "1002", "", "", 1, string(phone.Offer()))
+	p.requestSDP("INVITE", "1002", "", "", 1, offer)
 	challenge := p.read()
 	checkResponse(t, challenge, 401)
 	auth := authFor(t, challenge, "1002", secondPass, "INVITE", dialURI)
-	p.requestSDP("INVITE", "1002", "", auth, 2, string(phone.Offer()))
+	p.requestSDP("INVITE", "1002", "", auth, 2, offer)
 	checkResponse(t, p.read(), 100)
+	ring := p.read()
+	checkResponse(t, ring, 180)
 	response := p.read()
 	checkResponse(t, response, 200)
 	_, answer, _ := strings.Cut(response, "\r\n\r\n")
-	if err := phone.Accept([]byte(answer)); err != nil {
+	// A baresip handset routes ACK and BYE to the advertised Contact.
+	target := strings.Trim(header(response, "Contact"), "<>")
+	if target != fmt.Sprintf("sip:1002@%s:%d;transport=tls", e.hostname, e.address.Port()) ||
+		header(ring, "Contact") != header(response, "Contact") || !strings.Contains(answer, " RTP/AVP 8") {
+		t.Fatal("handset cannot route its ACK to this Contact or did not negotiate SDES")
+	}
+	// This synthetic media peer originally generated a SAVP offer.
+	if err := phone.Accept([]byte(strings.Replace(answer, "RTP/AVP", "RTP/SAVP", 1))); err != nil {
 		t.Fatal(err)
 	}
 	to := header(response, "To")
-	p.request("ACK", "1002", to, "", 2)
+	p.sendRequest("ACK", target, "1002", to, 2, "ACK", "", "", "")
 	frame := make([]int16, 160)
 	for i := range frame {
 		frame[i] = 1000
@@ -298,11 +321,36 @@ func TestHandsetMutualTLSAndSRTP(t *testing.T) {
 	if received, err := phone.ReadPCM(ctx); err != nil || len(received) != 160 || received[0] != 1008 {
 		t.Fatal("handset did not receive the returned SRTP audio")
 	}
-	p.request("BYE", "1002", to, "", 3)
+	p.sendRequest("BYE", target, "1002", to, 3, "BYE", "", "", "")
 	checkResponse(t, p.read(), 200)
 	select {
 	case <-ended:
 	case <-ctx.Done():
 		t.Fatal("handset BYE did not stop the echo endpoint")
+	}
+}
+
+func TestDialogContactTransportPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name, transport, scheme, contact, route, want string
+	}{
+		{"direct TLS", "TLS", "sip", "sip", "", "sip:1002@sip.example.net:64000;transport=tls"},
+		{"SIPS target", "TLS", "sips", "sip", "", "sips:1002@sip.example.net:64000"},
+		{"SIPS contact", "TLS", "sip", "sips", "", "sips:1002@sip.example.net:64000"},
+		{"SIPS route", "TLS", "sip", "sip", "sips", "sips:1002@sip.example.net:64000"},
+		{"LAN UDP", "UDP", "sip", "sip", "", "sip:1002@sip.example.net:64000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := Endpoint{transport: tc.transport, hostname: "sip.example.net", address: netip.MustParseAddrPort("127.0.0.1:64000")}
+			req := sip.NewRequest(sip.INVITE, sip.Uri{Scheme: tc.scheme, Host: "example.invalid"})
+			req.AppendHeader(&sip.ContactHeader{Address: sip.Uri{Scheme: tc.contact, Host: "untrusted.invalid", Port: 5060}})
+			if tc.route != "" {
+				req.AppendHeader(&sip.RecordRouteHeader{Address: sip.Uri{Scheme: tc.route, Host: "untrusted.invalid"}})
+			}
+			contact := e.dialogContact("1002", e.sipOverTLS(req))
+			if contact.Address.String() != tc.want {
+				t.Fatal("incorrect dialog contact")
+			}
+		})
 	}
 }

@@ -23,6 +23,7 @@ type sharedHandset struct {
 	conn     *tls.Conn
 	reader   *bufio.Reader
 	sequence int
+	sipTLS   bool // model a client using sip: with an explicit TLS transport
 }
 
 func sharedConfig(t *testing.T) (Config, *tls.Config) {
@@ -61,6 +62,9 @@ func (p *sharedHandset) register(ext, auth string, remove bool) string {
 	req := strings.ReplaceAll(tlsRegister(p.conn, p.sequence, ""), "sip:1001@", "sip:"+ext+"@")
 	// Both accounts use the same opaque contact on one TLS connection.
 	req = strings.Replace(req, "sips:1001@", "sips:shared-phone@", 1)
+	if p.sipTLS {
+		req = strings.Replace(req, "sips:shared-phone@example.invalid:5061", "sip:shared-phone@example.invalid:5061;transport=tls", 1)
+	}
 	if remove {
 		req = strings.Replace(req, "Expires: 60", "Expires: 0", 1)
 	}
@@ -88,6 +92,11 @@ func (p *sharedHandset) bind(ext, pass string, remove bool) {
 }
 
 func TestSharedTLSMultiExtension(t *testing.T) {
+	t.Run("SIPS", func(t *testing.T) { testSharedTLSMultiExtension(t, false) })
+	t.Run("SIP over TLS", func(t *testing.T) { testSharedTLSMultiExtension(t, true) })
+}
+
+func testSharedTLSMultiExtension(t *testing.T, sipTLS bool) {
 	cfg, client := sharedConfig(t)
 	e, err := Start(t.Context(), cfg, nil)
 	if err != nil {
@@ -95,6 +104,7 @@ func TestSharedTLSMultiExtension(t *testing.T) {
 	}
 	defer e.Close()
 	p := sharedPhone(t, e, client)
+	p.sipTLS = sipTLS
 	p.bind("1001", testPassword, false)
 	checkResponse(t, p.register("1003", "", false), 403)
 	challenge := p.register("1002", "", false)
@@ -115,7 +125,13 @@ func TestSharedTLSMultiExtension(t *testing.T) {
 	result := make(chan error, 1)
 	go func() { _, err := e.Dial(ctx, secondary, "12345", []byte("offer")); result <- err }()
 	invite := p.read()
-	if !strings.HasPrefix(invite, "INVITE sips:shared-phone@") || !strings.Contains(header(invite, "To"), "sip:1002@") || !strings.Contains(header(invite, "Contact"), "sips:1002@") {
+	scheme, param := "sips", ""
+	if sipTLS {
+		scheme, param = "sip", ";transport=tls"
+	}
+	wantTarget := fmt.Sprintf("INVITE %s:shared-phone@%s%s SIP/2.0", scheme, p.conn.LocalAddr(), param)
+	wantContact := fmt.Sprintf("<%s:1002@%s:%d%s>", scheme, e.hostname, e.address.Port(), param)
+	if !strings.HasPrefix(invite, wantTarget) || !strings.Contains(header(invite, "To"), "sip:1002@") || header(invite, "Contact") != wantContact {
 		t.Fatal("wrong extension or contact in handset INVITE")
 	}
 	p.send(fmt.Sprintf("SIP/2.0 486 Busy Here\r\nVia: %s\r\nFrom: %s\r\nTo: %s;tag=phone\r\nCall-ID: %s\r\nCSeq: %s\r\nContent-Length: 0\r\n\r\n", header(invite, "Via"), header(invite, "From"), header(invite, "To"), header(invite, "Call-ID"), header(invite, "CSeq")))

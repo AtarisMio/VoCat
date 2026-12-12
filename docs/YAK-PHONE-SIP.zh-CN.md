@@ -78,6 +78,8 @@ VoCat 开启「媒体加密 (SDES-SRTP)」时，在 YakPhone 的媒体加密选�
 
 YakPhone 拨出语音通话时，VoCat 支持 `RTP/SAVP` 和带 SDES 密钥的 `RTP/AVP`（[RFC 8643 §3](https://www.rfc-editor.org/rfc/rfc8643.html#section-3)）。开启媒体加密后，两种格式都必须协商有效的 `AES_CM_128_HMAC_SHA1_80`，不会回退到明文 RTP。
 
+直连的 SIP over TLS 分机会收到带 `;transport=tls` 和实际监听端口的 `sip:` 联系地址，供手机发送接通确认和挂断请求。明确要求 `sips:` 的请求仍使用该协议。若运营商已经接通，VoCat 发出 `200 OK` 后 8 秒内仍未收到手机的 `ACK`，就会挂断蜂窝通话并释放线路。迟到的确认只用于结束原 SIP 会话。
+
 如果 YakPhone 提示 `488 Not Acceptable Here`，请在 VoCat 日志中搜索 `SIP offer rejected`。其中 `audio_codec` 表示未找到可用的 G.711 编码，`sdes_missing` 或 `sdes_suite` 表示密钥缺失或加密套件不兼容，`audio_peer` 表示媒体地址与注册来源不符。排查时只需提供错误类别，请勿分享包含认证头或媒体密钥的完整 SIP 日志。
 
 例如三台设备使用 `6001`、`6002`、`6003`，在 YakPhone 里添加三个账号，只更改用户名、认证用户名和各自的密码。可共用同一份客户端证书。每个分机只接收其绑定设备的电话。外拨时选择相应账号，VoCat 仅使用该设备，不会切换到其他 SIM。当前整个 SIP 服务同时支持一路通话。

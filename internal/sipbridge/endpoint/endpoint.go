@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -78,6 +79,7 @@ type Binding struct {
 	extension string
 	peer      netip.AddrPort
 	user      string
+	sipTLS    bool
 	flow      *tlsFlow
 	// A refresh preserves the binding. Unregistering and then registering
 	// again on the same connection must not revive pending calls.
@@ -337,12 +339,38 @@ func (e *Endpoint) addressRequest(req *sip.Request, peer netip.AddrPort) {
 	req.SetDestination(peer.String())
 }
 
-func (e *Endpoint) remoteURI(peer netip.AddrPort, user string) sip.Uri {
-	uri := sip.Uri{Scheme: "sip", User: user, Host: peer.Addr().String(), Port: int(peer.Port())}
+// Direct SIP-over-TLS handsets such as baresip route ACK and BYE via
+// sip:...;transport=tls. Preserve explicit SIPS requirements (RFC 5630).
+// This choice never changes the authenticated connection or transport.
+func (e *Endpoint) sipOverTLS(req *sip.Request) bool {
+	if !e.Secure() || strings.EqualFold(req.Recipient.Scheme, "sips") {
+		return false
+	}
+	if route := req.RecordRoute(); route != nil && strings.EqualFold(route.Address.Scheme, "sips") {
+		return false
+	}
+	contact := req.Contact()
+	return contact != nil && strings.EqualFold(contact.Address.Scheme, "sip")
+}
+
+func (e *Endpoint) dialogURI(host string, port uint16, user string, sipTLS bool) sip.Uri {
+	uri := sip.Uri{Scheme: "sip", User: user, Host: host, Port: int(port)}
 	if e.Secure() {
-		uri.Scheme = "sips"
+		if sipTLS {
+			uri.UriParams.Add("transport", "tls")
+		} else {
+			uri.Scheme = "sips"
+		}
 	}
 	return uri
+}
+
+func (e *Endpoint) dialogContact(extension string, sipTLS bool) *sip.ContactHeader {
+	return &sip.ContactHeader{Address: e.dialogURI(e.hostname, e.address.Port(), extension, sipTLS)}
+}
+
+func (e *Endpoint) remoteURI(peer netip.AddrPort, user string, sipTLS bool) sip.Uri {
+	return e.dialogURI(peer.Addr().String(), peer.Port(), user, sipTLS)
 }
 
 func contactUser(contact *sip.ContactHeader, fallback string) string {

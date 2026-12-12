@@ -93,12 +93,7 @@ func (e *Endpoint) receiveInvite(req *sip.Request, tx sip.ServerTransaction) {
 		res := e.response(req, code, reason)
 		res.To().Params.Add("tag", tag)
 		if code < 300 {
-			contact := &sip.ContactHeader{Address: e.localURI(extension)}
-			contact.Address.Port = int(e.address.Port())
-			if e.Secure() {
-				contact.Address.Scheme = "sips"
-			}
-			res.AppendHeader(contact)
+			res.AppendHeader(e.dialogContact(extension, e.sipOverTLS(req)))
 		}
 		return res
 	}
@@ -128,6 +123,7 @@ func (e *Endpoint) receiveInvite(req *sip.Request, tx sip.ServerTransaction) {
 	}
 	defer reject(500)
 	var dialog *Dialog
+	var finishPendingACK func()
 	defer func() {
 		if dialog != nil {
 			dialog.finish()
@@ -158,13 +154,18 @@ func (e *Endpoint) receiveInvite(req *sip.Request, tx sip.ServerTransaction) {
 			res.AppendHeader(&ct)
 			res.SetBody(slices.Clone(sdp))
 			var err error
-			dialog, err = e.answerHandset(ctx, cancel, req, tx, res, binding)
+			dialog, finishPendingACK, err = e.answerHandset(ctx, cancel, req, tx, res, binding)
 			if err != nil {
 				return nil, nil, err
 			}
 			return dialog.Done(), func() { _ = dialog.Hangup(e.ctx) }, nil
 		},
 	})
+	// The bridge has released the modem and media slot. Keep ownership of
+	// the transaction here until the late dialog can be ended.
+	if finishPendingACK != nil {
+		finishPendingACK()
+	}
 }
 
 func (e *Endpoint) watchHandset(ctx context.Context, cancel context.CancelFunc, binding Binding) {
@@ -189,13 +190,13 @@ func (e *Endpoint) watchHandset(ctx context.Context, cancel context.CancelFunc, 
 	}
 }
 
-func (e *Endpoint) answerHandset(ctx context.Context, cancel context.CancelFunc, req *sip.Request, tx sip.ServerTransaction, res *sip.Response, binding Binding) (*Dialog, error) {
+func (e *Endpoint) answerHandset(ctx context.Context, cancel context.CancelFunc, req *sip.Request, tx sip.ServerTransaction, res *sip.Response, binding Binding) (*Dialog, func(), error) {
 	id, err := sip.DialogIDFromResponse(res)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	from, to := res.To().AsFrom(), req.From().AsTo()
-	bye := sip.NewRequest(sip.BYE, e.remoteURI(binding.peer, contactUser(req.Contact(), binding.user)))
+	bye := sip.NewRequest(sip.BYE, e.remoteURI(binding.peer, contactUser(req.Contact(), binding.user), e.sipOverTLS(req)))
 	e.addressRequest(bye, binding.peer)
 	bye.AppendHeader(&from)
 	bye.AppendHeader(&to)
@@ -206,44 +207,53 @@ func (e *Endpoint) answerHandset(ctx context.Context, cancel context.CancelFunc,
 	e.mu.Lock()
 	e.dialogs[id] = dialog
 	e.mu.Unlock()
-	stop := context.AfterFunc(ctx, dialog.finish)
-	defer func() {
-		if err != nil {
-			stop()
-			dialog.finish()
-		}
-	}()
-	// Keep 2xx retransmissions independent of the transaction lifetime and
-	// stop as soon as we have a matching ACK (including a new Via branch).
-	delay := sip.T1
-	timeout := time.NewTimer(64 * sip.T1)
-	defer timeout.Stop()
-	resend := time.NewTimer(delay)
-	defer resend.Stop()
-	if err = tx.Respond(res); err != nil {
-		return nil, err
+	context.AfterFunc(ctx, dialog.finish)
+	if err := tx.Respond(res); err != nil {
+		return dialog, nil, err
 	}
-	for {
-		select {
-		case <-ctx.Done():
-			err = ctx.Err()
-		case <-timeout.C:
-			err = errors.New("SIP answer not acknowledged")
-		case <-resend.C:
-			err = tx.Respond(res)
-			delay = min(delay*2, sip.T2)
-			resend.Reset(delay)
-		case <-dialog.incoming.ack:
-			return dialog, nil
-		case ack := <-tx.Acks():
-			if ack != nil {
-				e.receiveAck(ack, tx)
+	// The carrier gets a shorter ACK budget than the SIP 2xx retransmission
+	// window. Both phases share the same deadline and retransmission schedule.
+	const carrierACKBudget = 8 * time.Second
+	delay := sip.T1
+	resend, timeout := time.After(delay), time.After(64*sip.T1)
+	releaseCarrier := errors.New("carrier ACK budget elapsed")
+	ackExpired := errors.New("SIP answer not acknowledged")
+	wait := func(budget <-chan time.Time) error {
+		for {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-budget:
+				return releaseCarrier
+			case <-timeout:
+				return ackExpired
+			case <-resend:
+				if err := tx.Respond(res); err != nil {
+					return err
+				}
+				delay = min(delay*2, sip.T2)
+				resend = time.After(delay)
+			case <-dialog.incoming.ack:
+				return nil
+			case ack := <-tx.Acks():
+				if ack != nil {
+					e.receiveAck(ack, tx)
+				}
 			}
 		}
-		if err != nil {
-			return nil, err
-		}
 	}
+	if err := wait(time.After(carrierACKBudget)); err != releaseCarrier {
+		return dialog, nil, err
+	}
+	if e.logger != nil {
+		e.logger.Warn("SIP ACK timeout, releasing carrier")
+	}
+	return dialog, func() {
+		// A late ACK ends only this SIP dialog. It cannot reattach media.
+		if err := wait(nil); (err == nil || err == ackExpired) && ctx.Err() == nil && e.current(binding) {
+			_ = dialog.Hangup(e.ctx)
+		}
+	}, context.DeadlineExceeded
 }
 
 func (e *Endpoint) handsetDialog(req *sip.Request, tx sip.ServerTransaction) *Dialog {

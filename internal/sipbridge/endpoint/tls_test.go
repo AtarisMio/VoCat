@@ -315,7 +315,7 @@ func TestSIPTLSDoesNotOpenNewHandsetConnection(t *testing.T) {
 	}
 	defer peer.Close()
 	target := peer.Addr().(*net.TCPAddr).AddrPort()
-	req := sip.NewRequest(sip.INVITE, e.remoteURI(target, "1001"))
+	req := sip.NewRequest(sip.INVITE, e.remoteURI(target, "1001", false))
 	e.addressRequest(req, target)
 	if _, err := e.client.TransactionRequest(t.Context(), req); !errors.Is(err, errNoRegisteredTLSFlow) {
 		t.Fatalf("expected TLS flow-only transport error, got %v", err)

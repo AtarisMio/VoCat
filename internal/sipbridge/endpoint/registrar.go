@@ -111,8 +111,8 @@ func (e *Endpoint) register(req *sip.Request, tx sip.ServerTransaction) {
 		}
 	default:
 		user := contactUser(contact, extension)
-		binding := Binding{IP: peer.Addr(), extension: extension, peer: peer, user: user, flow: flow, registeredAt: now}
-		if active != nil && active.binding.peer == peer && active.binding.flow == flow && active.binding.user == user {
+		binding := Binding{IP: peer.Addr(), extension: extension, peer: peer, user: user, flow: flow, sipTLS: e.sipOverTLS(req), registeredAt: now}
+		if active != nil && active.binding.peer == peer && active.binding.flow == flow && active.binding.user == user && active.binding.sipTLS == binding.sipTLS {
 			binding = active.binding
 		}
 		active = &registration{
