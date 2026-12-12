@@ -153,17 +153,23 @@ func (s *Server) StartSMSNotificationDispatchers(ctx context.Context) {
 	}
 }
 
-// StartYakSMSNotifications forwards only newly stored, complete SMS from the
-// device associated with the configured YakPhone account.
-func (s *Server) StartYakSMSNotifications(ctx context.Context, deviceID string, notify func(context.Context, string, string) error) {
-	if deviceID == "" || notify == nil {
+var errYakSMSFiltered = errors.New("no active Yak SMS route")
+
+// Resolve the receiving modem at delivery time. Unassigned devices advance
+// the cursor without creating a successful push log or a retry.
+func (s *Server) StartYakSMSNotifications(ctx context.Context, notify func(context.Context, string, string, string, string) (bool, error)) {
+	if notify == nil {
 		return
 	}
 	go s.runSMSNotificationChannel(ctx, yakSMSNotificationChannel, func(ctx context.Context, _ string, _ map[string]any, message smsNotification) error {
-		if message.DeviceID != deviceID || message.Voicemail {
-			return nil
+		if message.Voicemail {
+			return errYakSMSFiltered
 		}
-		return notify(ctx, message.Number, message.Content)
+		sent, err := notify(ctx, message.DeviceID, message.DeviceName, message.Number, message.Content)
+		if err == nil && !sent {
+			return errYakSMSFiltered
+		}
+		return err
 	})
 }
 
@@ -260,7 +266,8 @@ func (s *Server) deliverSMSNotificationsOnce(
 					continue
 				}
 				notification := s.newSMSNotification(ctx, message)
-				if sendErr := send(s.notificationDestinationContext(ctx), channel, config, notification); sendErr != nil {
+				sendErr := send(s.notificationDestinationContext(ctx), channel, config, notification)
+				if sendErr != nil && !errors.Is(sendErr, errYakSMSFiltered) {
 					if message.ID == state.failedMessageID {
 						state.failedAttempts++
 					} else {
@@ -282,8 +289,10 @@ func (s *Server) deliverSMSNotificationsOnce(
 					}
 					break
 				}
-				s.logger.Debug("SMS notification sent",
-					"category", "sms", "channel", channel, "sms_id", message.ID)
+				if sendErr == nil {
+					s.logger.Debug("SMS notification sent",
+						"category", "sms", "channel", channel, "sms_id", message.ID, "device_id", message.DeviceID)
+				}
 				state.id = message.ID
 				state.lastError = ""
 				state.consecutiveFailures = 0

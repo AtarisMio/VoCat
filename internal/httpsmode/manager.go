@@ -66,6 +66,16 @@ func New(ctx context.Context, database *store.Store, dir, address string) (*Mana
 
 func (manager *Manager) Enabled() bool { return manager != nil && manager.enabled.Load() }
 
+// EnableForProcess opts a standalone installation into HTTPS without
+// activating developer mode or overwriting its persisted switch.
+func (manager *Manager) EnableForProcess() error {
+	if err := manager.ensureCertificate(); err != nil {
+		return err
+	}
+	manager.enabled.Store(true)
+	return nil
+}
+
 func (manager *Manager) SetEnabled(ctx context.Context, enabled bool) (State, error) {
 	if enabled {
 		if err := manager.ensureCertificate(); err != nil {

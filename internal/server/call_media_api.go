@@ -19,22 +19,31 @@ const maxCallMediaMessage = 16 << 10
 
 // handleCallMedia upgrades an authenticated same-origin request to a binary
 // PCM bridge. Each WebSocket message contains little-endian signed 16-bit,
-// 8 kHz, mono samples from the active IMS or USB modem voice call.
+// 8 kHz, mono samples. Native outgoing calls can receive early audio before
+// answer, but the modem must confirm the call is active before any uplink.
 func (s *Server) handleCallMedia(w http.ResponseWriter, r *http.Request, config store.Device) bool {
 	if !requireMethod(w, r, http.MethodGet) {
 		return true
 	}
+	isNative := s.callTransport(config.ID) == "cellular"
+	logMedia := func(stage string, frames int) {
+		if isNative && s.logger != nil {
+			s.logger.Info("cellular browser audio", "category", "call", "event", "call.cellular_media",
+				"device_id", config.ID, "stage", stage, "downlink_frames", frames)
+		}
+	}
 	callID := strings.TrimSpace(r.URL.Query().Get("call_id"))
 	if callID == "" || len(callID) > 256 {
+		logMedia("invalid_request", 0)
 		writeError(w, http.StatusBadRequest, "invalid_call_id", "call_id is required")
 		return true
 	}
 	var media vowifi.CallMedia
-	var native cellularMediaBinding
+	var native *cellularMediaBinding
 	var err error
-	isNative := s.callTransport(config.ID) == "cellular"
 	if isNative {
 		if !cellularMediaOwner.TryLock() {
+			logMedia("busy", 0)
 			writeError(w, http.StatusConflict, "call_media_in_use", "call audio is already connected")
 			return true
 		}
@@ -57,6 +66,7 @@ func (s *Server) handleCallMedia(w http.ResponseWriter, r *http.Request, config 
 		media, err = controller.CallMedia(r.Context(), config.ID, callID)
 	}
 	if err != nil {
+		logMedia("binding_failed", 0)
 		writeError(w, http.StatusConflict, "call_media_unavailable", err.Error())
 		return true
 	}
@@ -64,6 +74,7 @@ func (s *Server) handleCallMedia(w http.ResponseWriter, r *http.Request, config 
 		CompressionMode: websocket.CompressionDisabled,
 	})
 	if err != nil {
+		logMedia("websocket_failed", 0)
 		return true
 	}
 	connection.SetReadLimit(maxCallMediaMessage)
@@ -72,12 +83,13 @@ func (s *Server) handleCallMedia(w http.ResponseWriter, r *http.Request, config 
 	defer connection.Close(websocket.StatusNormalClosure, "call media closed")
 	if isNative {
 		if !s.cellularMediaStillMatches(ctx, native) {
+			logMedia("identity_changed", 0)
 			_ = connection.Close(websocket.StatusPolicyViolation, "native voice call changed")
 			return true
 		}
 		audio, err := cellularpcm.Open(ctx, native.audio)
 		if err != nil {
-			s.logger.Debug("could not open USB modem audio", "device_id", config.ID, "error", err)
+			logMedia("audio_open_failed", 0)
 			_ = connection.Close(websocket.StatusInternalError, "USB modem audio unavailable")
 			return true
 		}
@@ -94,35 +106,16 @@ func (s *Server) handleCallMedia(w http.ResponseWriter, r *http.Request, config 
 		}()
 	}
 
-	downlink := make(chan error, 1)
+	logMedia("opened", 0)
 	go func() {
 		defer cancel()
-		for {
-			samples, readErr := media.ReadPCM(ctx)
-			if readErr != nil {
-				downlink <- readErr
-				return
-			}
-			payload := make([]byte, len(samples)*2)
-			for index, sample := range samples {
-				binary.LittleEndian.PutUint16(payload[index*2:], uint16(sample))
-			}
-			if writeErr := connection.Write(ctx, websocket.MessageBinary, payload); writeErr != nil {
-				downlink <- writeErr
-				return
-			}
-		}
+		frames, stage := sendCallDownlink(ctx, media, func(payload []byte) error {
+			return connection.Write(ctx, websocket.MessageBinary, payload)
+		})
+		logMedia(stage, frames)
 	}()
 
 	for {
-		select {
-		case err := <-downlink:
-			if !errors.Is(err, context.Canceled) && !errors.Is(err, io.EOF) {
-				s.logger.Debug("call media downlink closed", "device_id", config.ID, "call_id", callID, "error", err)
-			}
-			return true
-		default:
-		}
 		messageType, payload, readErr := connection.Read(ctx)
 		if readErr != nil {
 			return true
@@ -130,12 +123,44 @@ func (s *Server) handleCallMedia(w http.ResponseWriter, r *http.Request, config 
 		if messageType != websocket.MessageBinary || len(payload) == 0 || len(payload)%2 != 0 {
 			continue
 		}
-		samples := make([]int16, len(payload)/2)
-		for index := range samples {
-			samples[index] = int16(binary.LittleEndian.Uint16(payload[index*2:]))
-		}
-		if err := media.WritePCM(samples); err != nil {
+		if err := writeCallMediaPayload(media, native, payload); err != nil {
 			return true
 		}
 	}
+}
+
+// Only the sender owns the count. A completed write does not imply playback.
+func sendCallDownlink(ctx context.Context, media vowifi.CallMedia, write func([]byte) error) (int, string) {
+	frames := 0
+	for {
+		samples, err := media.ReadPCM(ctx)
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
+				return frames, "closed"
+			}
+			return frames, "audio_read_failed"
+		}
+		payload := make([]byte, len(samples)*2)
+		for index, sample := range samples {
+			binary.LittleEndian.PutUint16(payload[index*2:], uint16(sample))
+		}
+		if err := write(payload); err != nil {
+			if ctx.Err() != nil {
+				return frames, "closed"
+			}
+			return frames, "socket_write_failed"
+		}
+		frames++
+	}
+}
+
+func writeCallMediaPayload(media vowifi.CallMedia, native *cellularMediaBinding, payload []byte) error {
+	if native != nil && !native.uplinkEnabled.Load() {
+		return nil // Discard early microphone frames, never queue them for answer.
+	}
+	samples := make([]int16, len(payload)/2)
+	for index := range samples {
+		samples[index] = int16(binary.LittleEndian.Uint16(payload[index*2:]))
+	}
+	return media.WritePCM(samples)
 }

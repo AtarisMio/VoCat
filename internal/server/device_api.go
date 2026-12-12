@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"vocat/internal/developer"
@@ -237,6 +238,10 @@ func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) bool {
 			writeError(w, http.StatusBadRequest, "invalid_device_type", "select a supported device type")
 			return true
 		}
+		payload.ID = strings.TrimSpace(payload.ID)
+		s.deviceConfigMu.Lock()
+		unlock := sync.OnceFunc(s.deviceConfigMu.Unlock)
+		defer unlock()
 		if _, err := s.store.Device(r.Context(), payload.ID); err == nil {
 			writeError(w, http.StatusConflict, "device_exists", "a device with this ID already exists")
 			return true
@@ -251,6 +256,9 @@ func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) bool {
 		}
 		if len(configured) >= deviceLimit {
 			writeError(w, http.StatusConflict, "device_limit_reached", i18n.Tf("设备数量已达上限，最多只能添加 %d 台设备", deviceLimit))
+			return true
+		}
+		if !s.allowDeviceIdentityChange(w, payload.ID) {
 			return true
 		}
 		devices, err := s.devices.Discover(r.Context())
@@ -303,6 +311,7 @@ func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) bool {
 			s.writeStoreError(w, err)
 			return true
 		}
+		unlock()
 		// Persist the physical binding before the first RF command. A newly
 		// enumerated USB modem may still be settling, or ModemManager may not yet
 		// have released its AT port. Rejecting the whole add operation in that
@@ -426,14 +435,17 @@ func (s *Server) handleDiscoveredDevices(w http.ResponseWriter, r *http.Request)
 		s.writeStoreError(w, err)
 		return true
 	}
-	// Resolve each configured reader against the full scan once so ambiguous
-	// names are left unbound in the discovery dialog as well as runtime actions.
-	readerBindings := make(map[string]string)
+	// Ambiguous readers and pinned modems must stay unbound.
+	bindings := make(map[string]string)
 	for _, config := range configured {
+		if pinnedEC20(config) {
+			_, bindings[config.ID], _ = verifiedEC20(config, devices)
+			continue
+		}
 		if config.DeviceBackend == pcsc.HardwareKind || store.NormalizeDeviceType(config.DeviceType) == store.DeviceTypeUSBSIMReader {
-			readerBindings[config.ID] = ""
+			bindings[config.ID] = ""
 			if matched, err := integration.MatchPhysicalDevice(config, devices); err == nil {
-				readerBindings[config.ID] = matched.ID
+				bindings[config.ID] = matched.ID
 			}
 		}
 	}
@@ -455,7 +467,7 @@ func (s *Server) handleDiscoveredDevices(w http.ResponseWriter, r *http.Request)
 		}
 		configuredID := ""
 		for _, config := range configured {
-			if physicalID, readerConfig := readerBindings[config.ID]; readerConfig {
+			if physicalID, bound := bindings[config.ID]; bound {
 				if physicalID == entry.ID {
 					configuredID = config.ID
 					break
@@ -469,6 +481,7 @@ func (s *Server) handleDiscoveredDevices(w http.ResponseWriter, r *http.Request)
 		}
 		result = append(result, map[string]any{
 			"hardware_kind":   candidate.HardwareKind,
+			"hardware_driver": candidate.HardwareDriver(),
 			"reader_name":     candidate.ReaderName,
 			"device_type":     discoveredDeviceType(candidate),
 			"discovery_key":   entry.ID,
@@ -518,6 +531,15 @@ func (s *Server) handleDeviceRescan(w http.ResponseWriter, r *http.Request) bool
 	return true
 }
 
+// Called under deviceConfigMu, before unregistering or touching any hardware.
+func (s *Server) allowDeviceIdentityChange(w http.ResponseWriter, id string) bool {
+	if s.sipSettings != nil && !s.sipSettings.PrepareDeviceChange(id) {
+		writeError(w, http.StatusConflict, "sip_device_in_use", "disable the device's SIP account before changing its modem or deleting the device")
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleDevicePath(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -532,6 +554,11 @@ func (s *Server) handleDevicePath(
 	if len(tail) == 0 {
 		switch r.Method {
 		case http.MethodDelete:
+			s.deviceConfigMu.Lock()
+			defer s.deviceConfigMu.Unlock()
+			if !s.allowDeviceIdentityChange(w, id) {
+				return true
+			}
 			if unregister, ok := s.vowifi.(VoWiFiUnregisterController); ok {
 				_ = unregister.Unregister(r.Context(), id)
 			}
@@ -559,9 +586,21 @@ func (s *Server) handleDevicePath(
 				writeError(w, http.StatusConflict, "immutable_device_id", "device ID cannot be changed")
 				return true
 			}
+			s.deviceConfigMu.Lock()
+			defer s.deviceConfigMu.Unlock()
+			// The request body may have arrived after a concurrent delete or rebind.
+			config, err = s.store.Device(r.Context(), id)
+			if err != nil {
+				s.writeStoreError(w, err)
+				return true
+			}
 			next := payload.toStoreDevice()
+			s.preserveEC20Binding(config, &next)
 			if !isValidModemIMEI(next.ModemIMEI) {
 				writeError(w, http.StatusBadRequest, "invalid_modem_imei", "modem IMEI must be exactly 15 ASCII digits")
+				return true
+			}
+			if (next.ModemIMEI != config.ModemIMEI || next.DeviceType != config.DeviceType) && !s.allowDeviceIdentityChange(w, id) {
 				return true
 			}
 			if !s.developerActive(r.Context()) {
@@ -651,6 +690,9 @@ func (s *Server) handleDevicePath(
 	case "config":
 		if !requireMethod(w, r, http.MethodGet) {
 			return true
+		}
+		if physicalPresent && pinnedEC20(config) {
+			config = projectEC20(config, &entry)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"data": map[string]any{"config": storedDeviceConfig(config)},
@@ -1902,7 +1944,7 @@ func (s *Server) dashboardDevices() []map[string]any {
 		modemStatus, _ := entry["modem"].(map[string]any)
 		runtime, _ := entry["vowifi_runtime"].(map[string]any)
 		vowifiActive, _ := runtime["tunnel_ready"].(bool)
-		result = append(result, map[string]any{
+		summary := map[string]any{
 			"id":                entry["id"],
 			"name":              entry["name"],
 			"device_type":       entry["device_type"],
@@ -1918,7 +1960,12 @@ func (s *Server) dashboardDevices() []map[string]any {
 			"vowifi_runtime":    runtime,
 			"network_connected": entry["network_connected"],
 			"model":             modemStatus["model"],
-		})
+		}
+		if name, ok := entry["cellular_interface"].(string); ok {
+			summary["cellular_interface"] = name
+			summary["cellular_device_id"] = entry["cellular_device_id"]
+		}
+		result = append(result, summary)
 	}
 	return result
 }
@@ -1926,6 +1973,9 @@ func (s *Server) dashboardDevices() []map[string]any {
 func (s *Server) physicalForConfig(config store.Device) (device.Device, string, bool) {
 	if s.devices == nil {
 		return device.Device{ID: config.ID}, "", false
+	}
+	if pinnedEC20(config) {
+		return verifiedEC20(config, s.devices.List())
 	}
 	if config.DeviceBackend == pcsc.HardwareKind || store.NormalizeDeviceType(config.DeviceType) == store.DeviceTypeUSBSIMReader {
 		entry, err := integration.MatchPhysicalDevice(config, s.devices.List())
@@ -1947,11 +1997,11 @@ func (s *Server) physicalForConfig(config store.Device) (device.Device, string, 
 
 func physicalMatchesConfig(entry device.Device, config store.Device) bool {
 	candidate := entry.Candidate
-	if entry.ID == config.ID {
-		return true
-	}
 	if config.ModemIMEI != "" && entry.Snapshot != nil && entry.Snapshot.IMEI != "" {
 		return config.ModemIMEI == entry.Snapshot.IMEI
+	}
+	if entry.ID == config.ID {
+		return true
 	}
 	if config.USBPath != "" && candidate.USBPath != "" {
 		if config.USBPath == candidate.USBPath {
@@ -1986,13 +2036,27 @@ func (s *Server) configuredDeviceSummary(
 	var result map[string]any
 	if entry != nil {
 		result = deviceSummary(*entry)
+		if name := strings.TrimSpace(entry.Candidate.NetworkInterface); entry.Discovered && name != "" {
+			result["cellular_interface"] = name
+			result["cellular_device_id"] = entry.ID
+		}
 	} else {
 		result = deviceSummary(device.Device{ID: config.ID})
 	}
 	result["id"] = config.ID
 	result["name"] = config.Name
 	result["device_type"] = store.NormalizeDeviceType(config.DeviceType)
-	result["interface"] = config.Interface
+	live := projectEC20(config, entry)
+	result["interface"] = live.Interface
+	if isEC20Config(config) {
+		result["usb_path"] = live.USBPath
+		result["control_device"] = live.ControlDevice
+		result["at_port"] = live.ATPort
+		result["hardware_driver"] = ""
+		if entry != nil && entry.Discovered {
+			result["hardware_driver"] = entry.Candidate.HardwareDriver()
+		}
+	}
 	result["proxy_port"] = config.ProxyPort
 	result["esim_transport"] = config.ESIMTransport
 	result["sms_enabled"] = config.SMSEnabled
@@ -2090,6 +2154,7 @@ func (s *Server) configuredDeviceOverview(
 		physical = &entry
 	}
 	result := s.configuredDeviceSummary(config, physical)
+	config = projectEC20(config, physical)
 	result["id"] = config.ID
 	result["name"] = config.Name
 	result["interface"] = config.Interface
@@ -2115,7 +2180,7 @@ func (s *Server) configuredDeviceOverview(
 	// kept warm by the 2s overview SSE cadence. Only meaningful when the modem
 	// data path is enabled and an interface is configured.
 	if connected, _ := result["network_connected"].(bool); developerActive && connected && strings.TrimSpace(config.Interface) != "" {
-		live := s.netTraffic.sample(config.ID, config.Interface, time.Now())
+		live := s.netTraffic.sample(config.ID, config.Interface, entry.ID+"|"+entry.Candidate.USBGeneration, time.Now())
 		result["private_ip"] = live.ipv4
 		result["traffic"] = map[string]string{
 			"rx":      formatLiveBytes(float64(live.minuteRx)),
@@ -2167,7 +2232,7 @@ func (s *Server) configuredDeviceStatus(
 	}
 	result["id"] = config.ID
 	result["name"] = config.Name
-	result["interface"] = config.Interface
+	result["interface"] = summary["interface"]
 	result["proxy_port"] = config.ProxyPort
 	return result
 }
@@ -2466,6 +2531,7 @@ func modemSummary(snapshot *device.Snapshot, phone string, phoneSource string) m
 			"home_carrier_plmn":         "",
 			"home_carrier_country_code": "",
 			"service_blocked":           false,
+			"cellular_voice_only":       false,
 			"blocked_reason":            "",
 			"network_mode":              "",
 			"radio_band":                "",
@@ -2489,7 +2555,7 @@ func modemSummary(snapshot *device.Snapshot, phone string, phoneSource string) m
 		IMSI: snapshot.IMSI, ICCID: snapshot.ICCID, SPN: snapshot.SPN,
 		GID1: snapshot.GID1, GID2: snapshot.GID2, MNCLength: snapshot.MNCLength,
 	})
-	blockedReason := device.RegionBlockReason(snapshot.IMSI)
+	blockedReason, voiceOnly := device.CellularRadioPolicy(snapshot)
 	return map[string]any{
 		"operator":                  snapshot.OperatorName,
 		"native_mcc":                mcc,
@@ -2503,6 +2569,7 @@ func modemSummary(snapshot *device.Snapshot, phone string, phoneSource string) m
 		"home_carrier_plmn":         homePLMN,
 		"home_carrier_country_code": homeCountry,
 		"service_blocked":           blockedReason != "",
+		"cellular_voice_only":       voiceOnly,
 		"blocked_reason":            blockedReason,
 		"network_mode":              snapshot.AccessTech,
 		"network_duplex":            "",

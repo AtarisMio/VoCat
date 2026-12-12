@@ -23,6 +23,7 @@ var (
 )
 
 func (s *Server) handleCalls(w http.ResponseWriter, r *http.Request, config store.Device, physicalID string) bool {
+	w.Header().Set("Cache-Control", "no-store")
 	if !requireMethod(w, r, http.MethodGet) {
 		return true
 	}
@@ -63,6 +64,7 @@ func (s *Server) handleCalls(w http.ResponseWriter, r *http.Request, config stor
 		s.writeDeviceError(w, err)
 		return true
 	}
+	s.callProgress.observe(s.logger, config.ID, response)
 	result["calls"] = parseCLCC(response)
 	result["raw"] = response.Text()
 	writeJSON(w, http.StatusOK, map[string]any{"data": result})

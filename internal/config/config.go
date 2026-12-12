@@ -21,6 +21,7 @@ type Config struct {
 	DatabasePath        string
 	SessionTTL          time.Duration
 	SecureCookies       bool
+	SelfSignedHTTPS     bool
 	ShutdownTimeout     time.Duration
 	MaxRequestBodyBytes int64
 	MCPEnabled          bool
@@ -37,6 +38,7 @@ type fileConfig struct {
 	LegacyAdminPassword *string `json:"admin_password"`
 	SessionTTL          *string `json:"session_ttl"`
 	SecureCookies       *bool   `json:"secure_cookies"`
+	SelfSignedHTTPS     *bool   `json:"self_signed_https"`
 	ShutdownTimeout     *string `json:"shutdown_timeout"`
 	MaxRequestBodyBytes *int64  `json:"max_request_body_bytes"`
 	MCPEnabled          *bool   `json:"mcp_enabled"`
@@ -130,6 +132,9 @@ func applyFile(cfg *Config, values fileConfig) error {
 	}
 	if values.SecureCookies != nil {
 		cfg.SecureCookies = *values.SecureCookies
+	}
+	if values.SelfSignedHTTPS != nil {
+		cfg.SelfSignedHTTPS = *values.SelfSignedHTTPS
 	}
 	if values.ShutdownTimeout != nil {
 		duration, err := time.ParseDuration(*values.ShutdownTimeout)

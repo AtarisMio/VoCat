@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"vocat/internal/cellularpcm"
@@ -32,7 +33,10 @@ type cellularVoiceCall struct {
 type cellularMediaBinding struct {
 	audio      cellularpcm.Device
 	physicalID string
-	call       cellularVoiceCall
+	// Only the CLCC watcher advances call after the initial upgrade check.
+	// The WebSocket reader uses the gate without reading the changing call.
+	call          cellularVoiceCall
+	uplinkEnabled atomic.Bool
 }
 
 type cellularCallAT = func(context.Context, string) (modem.Response, error)
@@ -138,31 +142,32 @@ func cellularPCMMode(ctx context.Context, execute cellularCallAT) (string, error
 	return "", errors.New("the modem USB voice routing could not be verified")
 }
 
-func (s *Server) cellularMediaBinding(ctx context.Context, config store.Device, callID string) (cellularMediaBinding, error) {
+func (s *Server) cellularMediaBinding(ctx context.Context, config store.Device, callID string) (*cellularMediaBinding, error) {
 	audio, physicalID, err := s.cellularAudioDevice(config)
 	if err != nil {
-		return cellularMediaBinding{}, err
+		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, cellularCallQueryTimeout)
 	defer cancel()
 	mode, err := cellularPCMMode(ctx, s.cellularAT(physicalID))
 	if err != nil || mode != "1,2" {
-		return cellularMediaBinding{}, errors.New("the modem is not routing call audio to USB")
+		return nil, errors.New("the modem is not routing call audio to USB")
 	}
 	response, err := s.devices.ExecuteAT(ctx, physicalID, "AT+CLCC")
 	if err != nil {
-		return cellularMediaBinding{}, errors.New("the modem call identity could not be verified")
+		return nil, errors.New("the modem call identity could not be verified")
 	}
-	call, err := activeCellularVoiceCall(response, callID)
+	call, err := cellularVoiceCallForMedia(response, callID)
 	if err != nil {
-		return cellularMediaBinding{}, err
+		return nil, err
 	}
-	return cellularMediaBinding{audio: audio, physicalID: physicalID, call: call}, nil
+	return &cellularMediaBinding{audio: audio, physicalID: physicalID, call: call}, nil
 }
 
-func (s *Server) watchCellularMedia(ctx context.Context, cancel context.CancelFunc, binding cellularMediaBinding) {
+func (s *Server) watchCellularMedia(ctx context.Context, cancel context.CancelFunc, binding *cellularMediaBinding) {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
+	defer binding.uplinkEnabled.Store(false)
 	for {
 		select {
 		case <-ctx.Done():
@@ -176,7 +181,7 @@ func (s *Server) watchCellularMedia(ctx context.Context, cancel context.CancelFu
 	}
 }
 
-func (s *Server) cellularMediaStillMatches(ctx context.Context, binding cellularMediaBinding) bool {
+func (s *Server) cellularMediaStillMatches(ctx context.Context, binding *cellularMediaBinding) bool {
 	if binding.audio.Validate() != nil {
 		return false
 	}
@@ -186,29 +191,39 @@ func (s *Server) cellularMediaStillMatches(ctx context.Context, binding cellular
 	if err != nil {
 		return false
 	}
-	current, err := activeCellularVoiceCall(response, binding.call.index)
-	return err == nil && current == binding.call
+	return binding.confirm(response)
 }
 
-func activeCellularVoiceCall(response modem.Response, callID string) (cellularVoiceCall, error) {
+func (binding *cellularMediaBinding) confirm(response modem.Response) bool {
+	previous := binding.call
+	current, err := cellularVoiceCallForMedia(response, previous.index)
+	// A poll can skip alerting. Never follow a reused index back to dialing.
+	progress := previous.state == current.state || current.state == 0 ||
+		(previous.state == 2 && current.state == 3)
+	previous.state = current.state
+	if err != nil || !progress || previous != current {
+		binding.uplinkEnabled.Store(false)
+		return false
+	}
+	binding.call = current
+	binding.uplinkEnabled.Store(current.state == 0)
+	return true
+}
+
+func cellularVoiceCallForMedia(response modem.Response, callID string) (cellularVoiceCall, error) {
 	calls, err := readCellularVoiceCalls(response)
 	if err != nil {
 		return cellularVoiceCall{}, err
 	}
-	var active cellularVoiceCall
-	for _, call := range calls {
-		if call.state != 0 {
-			continue
-		}
-		if active.index != "" || call.multiparty {
-			return cellularVoiceCall{}, errors.New("the modem has shared native call audio")
-		}
-		active = call
+	if len(calls) != 1 || calls[0].multiparty || calls[0].index != callID {
+		return cellularVoiceCall{}, errors.New("the requested native voice call is not the only call")
 	}
-	if active.index == "" || active.index != callID {
+	call := calls[0]
+	early := call.direction == 0 && call.number != "" && (call.state == 2 || call.state == 3)
+	if call.state != 0 && !early {
 		return cellularVoiceCall{}, errors.New("the requested native voice call is not active")
 	}
-	return active, nil
+	return call, nil
 }
 
 func readCellularVoiceCalls(response modem.Response) ([]cellularVoiceCall, error) {

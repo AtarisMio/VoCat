@@ -42,6 +42,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Address != "0.0.0.0:7575" {
 		t.Fatalf("Address = %q", cfg.Address)
 	}
+	if cfg.SelfSignedHTTPS {
+		t.Fatal("self-signed HTTPS must be opt-in")
+	}
 	if cfg.ProbeUnknownUSB {
 		t.Fatal("unknown USB serial probing must be opt-in")
 	}
@@ -75,6 +78,7 @@ func TestLoadFileThenEnvironmentOverride(t *testing.T) {
 		"database_path": "/tmp/from-file.db",
 		"session_ttl": "2h",
 		"secure_cookies": false,
+		"self_signed_https": true,
 		"shutdown_timeout": "12s",
 		"max_request_body_bytes": 4096
 	}`)
@@ -90,7 +94,7 @@ func TestLoadFileThenEnvironmentOverride(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if cfg.Address != "0.0.0.0:9000" || !cfg.SecureCookies {
+	if cfg.Address != "0.0.0.0:9000" || !cfg.SecureCookies || !cfg.SelfSignedHTTPS {
 		t.Fatalf("environment override not applied: %+v", cfg)
 	}
 	if cfg.SessionTTL != 2*time.Hour {

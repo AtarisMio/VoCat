@@ -42,6 +42,29 @@ func TestManagerPersistsToggleAndCertificate(t *testing.T) {
 	}
 }
 
+func TestProcessHTTPSDoesNotPersistDeveloperToggle(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	db, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	m, err := New(ctx, db, dir, "127.0.0.1:7575")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.EnableForProcess(); err != nil || !m.Enabled() || m.State("").Fingerprint == "" {
+		t.Fatalf("HTTPS opt-in: %v", err)
+	}
+	fresh, err := New(ctx, db, dir, "127.0.0.1:7575")
+	if err != nil || fresh.Enabled() {
+		t.Fatalf("unexpected persisted opt-in: %v", err)
+	}
+	if err := fresh.EnableForProcess(); err != nil || fresh.State("").Fingerprint != m.State("").Fingerprint {
+		t.Fatalf("HTTPS identity changed on restart: %v", err)
+	}
+}
+
 func TestMultiplexerRoutesPlainAndTLS(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()

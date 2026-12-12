@@ -30,7 +30,7 @@ func (audio verifiedCellularSIPAudio) Open(ctx context.Context) (cellularSIPPCM,
 	return cellularpcm.Open(ctx, audio.Device)
 }
 
-// CellularSIPCall controls one observed incoming call on the configured modem.
+// CellularSIPCall controls one verified call on the configured modem.
 type CellularSIPCall struct {
 	DeviceID string
 	ID       string
@@ -87,7 +87,7 @@ func (call *CellularSIPCall) State(ctx context.Context) (string, error) {
 func (call *CellularSIPCall) Answer(ctx context.Context) error {
 	call.mu.Lock()
 	defer call.mu.Unlock()
-	if call.closed || call.finished || call.answered {
+	if call.closed || call.finished || call.answered || call.identity.direction != 1 {
 		return errCellularAnswerTarget
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -227,8 +227,8 @@ func (call *CellularSIPCall) CallMedia(ctx context.Context) (vowifi.CallMedia, e
 	return call.media, err
 }
 
-// Hangup explicitly declines the exact still-ringing call or ends the active
-// call this SIP leg answered. It never ends a call owned by a different client.
+// Hangup declines the verified incoming call or ends the exact call this SIP
+// leg answered or dialed.
 func (call *CellularSIPCall) Hangup(ctx context.Context) error {
 	call.mu.Lock()
 	defer call.mu.Unlock()
@@ -251,7 +251,14 @@ func (call *CellularSIPCall) hangup(ctx context.Context) error {
 			return nil
 		}
 		state := calls[0].state
-		if (call.answered && state != 0) || (!call.answered && state != 4) {
+		if call.identity.direction == 0 {
+			if !outboundProgress(call.identity.state, state) {
+				return nil
+			}
+			if err := call.audio.Validate(); err != nil {
+				return err
+			}
+		} else if (call.answered && state != 0) || (!call.answered && state != 4) {
 			return nil
 		}
 		response, err := execute(ctx, "ATH")
@@ -295,7 +302,7 @@ type cellularSIPRing struct {
 }
 
 func (s *Server) forwardCellularSIPCall(ctx context.Context, config store.Device, physicalID string, response modem.Response) {
-	if s.onCellularSIPCall == nil || config.ID != s.cellularSIPDeviceID {
+	if s.onCellularSIPCall == nil || s.cellularSIPDevice == nil || !s.cellularSIPDevice(config.ID) {
 		return
 	}
 	calls, err := readCellularVoiceCalls(response)
@@ -309,7 +316,7 @@ func (s *Server) forwardCellularSIPCall(ctx context.Context, config store.Device
 	}
 	event := cellularSIPRing{physicalID: physicalID, identity: ringing}
 	s.cellularSIPMu.Lock()
-	if s.cellularSIPRing == event {
+	if s.cellularSIPRings[config.ID] == event {
 		s.cellularSIPMu.Unlock()
 		return
 	}
@@ -318,16 +325,17 @@ func (s *Server) forwardCellularSIPCall(ctx context.Context, config store.Device
 		s.cellularSIPMu.Unlock()
 		return
 	}
-	s.cellularSIPRing = event
+	if s.cellularSIPRings == nil {
+		s.cellularSIPRings = make(map[string]cellularSIPRing)
+	}
+	s.cellularSIPRings[config.ID] = event
 	s.cellularSIPMu.Unlock()
 	s.onCellularSIPCall(newCellularSIPCall(ctx, s, config, physicalID, ringing, verifiedCellularSIPAudio{audio}))
 }
 
 func (s *Server) clearCellularSIPRing(deviceID string) {
-	if s.onCellularSIPCall == nil || deviceID != s.cellularSIPDeviceID {
-		return
-	}
+
 	s.cellularSIPMu.Lock()
-	s.cellularSIPRing = cellularSIPRing{}
+	delete(s.cellularSIPRings, deviceID)
 	s.cellularSIPMu.Unlock()
 }

@@ -156,15 +156,6 @@ func TestEnforceCardRegionLiftsBlockForAllowedSIM(t *testing.T) {
 	manager := newRegionTestManager(t, client)
 	database := newRegionTestStore(t)
 
-	if err := database.UpsertCardPolicy(context.Background(), store.CardPolicy{
-		ICCID:           "89860012345678901234",
-		AirplaneEnabled: true,
-		IPVersion:       "IPV4V6",
-		Source:          cardPolicySourceRegionBlock,
-	}); err != nil {
-		t.Fatalf("seed block policy: %v", err)
-	}
-
 	snapshot := &device.Snapshot{
 		DeviceID:   regionTestDeviceID,
 		SIMReady:   true,
@@ -172,11 +163,61 @@ func TestEnforceCardRegionLiftsBlockForAllowedSIM(t *testing.T) {
 		ICCID:      "89012601234567890123",
 		FlightMode: true,
 	}
-	enforceCardRegion(context.Background(), regionTestLogger(), database, manager, regionTestDeviceID, snapshot)
+	ctx := context.Background()
+	const otherCard = "89860012345678901234"
+	for _, iccid := range []string{snapshot.ICCID, otherCard} {
+		if err := database.UpsertCardPolicy(ctx, store.CardPolicy{
+			ICCID: iccid, AirplaneEnabled: true, IPVersion: "IPV4V6", Source: cardPolicySourceRegionBlock,
+		}); err != nil {
+			t.Fatalf("seed block policy: %v", err)
+		}
+	}
+	enforceCardRegion(ctx, regionTestLogger(), database, manager, regionTestDeviceID, snapshot)
 	client.assertExhausted(t)
 
-	if _, err := database.CardPolicy(context.Background(), "89860012345678901234"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("expected the auto block policy to be cleared, got err=%v", err)
+	if _, err := database.CardPolicy(ctx, snapshot.ICCID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected the current card's auto policy to be cleared, got err=%v", err)
+	}
+	// A second refresh now has no matching policy and must also leave other cards alone.
+	enforceCardRegion(ctx, regionTestLogger(), database, manager, regionTestDeviceID, snapshot)
+	if policy, err := database.CardPolicy(ctx, otherCard); err != nil ||
+		policy.Source != cardPolicySourceRegionBlock || !policy.AirplaneEnabled {
+		t.Fatalf("other card's auto policy changed: %+v, %v", policy, err)
+	}
+}
+
+func TestLiftCardRegionBlockRequiresConfirmedAllowedCard(t *testing.T) {
+	ctx := context.Background()
+	const iccid = "89012601234567890123"
+	const allowed = "310260123456789"
+	for _, test := range []struct {
+		name, source, imsi, iccid string
+		ready                     bool
+	}{
+		{"user policy", "user", allowed, iccid, true},
+		{"missing ICCID", cardPolicySourceRegionBlock, allowed, " ", true},
+		{"not ready", cardPolicySourceRegionBlock, allowed, iccid, false},
+		{"missing IMSI", cardPolicySourceRegionBlock, "", iccid, true},
+		{"truncated IMSI", cardPolicySourceRegionBlock, "310260", iccid, true},
+		{"malformed IMSI", cardPolicySourceRegionBlock, "unavailable", iccid, true},
+		{"placeholder IMSI", cardPolicySourceRegionBlock, "310000000000000", iccid, true},
+		{"blocked MCC", cardPolicySourceRegionBlock, "460001234567890", iccid, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			database := newRegionTestStore(t)
+			if err := database.UpsertCardPolicy(ctx, store.CardPolicy{
+				ICCID: iccid, AirplaneEnabled: true, Source: test.source,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			snapshot := &device.Snapshot{
+				DeviceID: regionTestDeviceID, SIMReady: test.ready, ICCID: test.iccid, IMSI: test.imsi, FlightMode: true,
+			}
+			liftCardRegionBlock(ctx, regionTestLogger(), database, nil, regionTestDeviceID, snapshot)
+			if policy, err := database.CardPolicy(ctx, iccid); err != nil || policy.Source != test.source || !policy.AirplaneEnabled {
+				t.Fatalf("expected unchanged policy, got %+v, %v", policy, err)
+			}
+		})
 	}
 }
 

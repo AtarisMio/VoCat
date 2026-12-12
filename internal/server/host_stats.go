@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"vocat/internal/device"
 )
 
 // hostStaticInfo describes hardware identities that do not change while the
@@ -19,17 +21,18 @@ type hostStaticInfo struct {
 
 // hostPerfSnapshot is one rendered read of host utilization for the dashboard.
 type hostPerfSnapshot struct {
-	CPUPercent    float64 `json:"cpu_percent"`
-	MemoryPercent float64 `json:"memory_percent"`
-	MemoryUsed    uint64  `json:"memory_used_bytes"`
-	MemoryTotal   uint64  `json:"memory_total_bytes"`
-	DiskPercent   float64 `json:"disk_percent"`
-	DiskUsed      uint64  `json:"disk_used_bytes"`
-	DiskTotal     uint64  `json:"disk_total_bytes"`
-	NetRxBps      float64 `json:"net_rx_bps"`
-	NetTxBps      float64 `json:"net_tx_bps"`
-	NetInterface  string  `json:"net_interface,omitempty"`
-	NetAvailable  bool    `json:"net_available"`
+	CPUPercent      float64          `json:"cpu_percent"`
+	MemoryPercent   float64          `json:"memory_percent"`
+	MemoryUsed      uint64           `json:"memory_used_bytes"`
+	MemoryTotal     uint64           `json:"memory_total_bytes"`
+	DiskPercent     float64          `json:"disk_percent"`
+	DiskUsed        uint64           `json:"disk_used_bytes"`
+	DiskTotal       uint64           `json:"disk_total_bytes"`
+	NetRxBps        float64          `json:"net_rx_bps"`
+	NetTxBps        float64          `json:"net_tx_bps"`
+	NetInterface    string           `json:"net_interface,omitempty"`
+	NetAvailable    bool             `json:"net_available"`
+	CellularNetwork hostCellularPerf `json:"cellular_network"`
 }
 
 // hostCPUTimes is one cumulative /proc/stat reading: idle already includes
@@ -65,6 +68,7 @@ type hostStatsSampler struct {
 	lastCPU      float64
 	netInterface string
 	network      hostNetSample
+	cellular     hostCellularNetSampler
 }
 
 type hostNetSample struct {
@@ -105,9 +109,13 @@ func (s *Server) handleDashboardHost(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
+	var devices []device.Device
+	if s.devices != nil {
+		devices = s.devices.List()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{
 		"host": s.hostStats.info(),
-		"perf": s.hostStats.perf(),
+		"perf": s.hostStats.perf(devices),
 	}})
 }
 
@@ -125,7 +133,7 @@ func (s *hostStatsSampler) info() hostStaticInfo {
 // perf renders one utilization snapshot. CPU and network rates need a baseline,
 // so the first-ever call takes a short inline second reading; later calls
 // average against the previous request.
-func (s *hostStatsSampler) perf() hostPerfSnapshot {
+func (s *hostStatsSampler) perf(devices []device.Device) hostPerfSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -159,19 +167,21 @@ func (s *hostStatsSampler) perf() hostPerfSnapshot {
 		s.cpuSampledAt, s.prevCPU = now, cpu
 	}
 	s.network.observe(now, rx, tx, netOK)
+	cellularCounters := readHostCellularCounters(devices)
 
 	return hostPerfSnapshot{
-		CPUPercent:    s.lastCPU,
-		MemoryPercent: memPercent,
-		MemoryUsed:    memUsed,
-		MemoryTotal:   memTotal,
-		DiskPercent:   diskPercent,
-		DiskUsed:      diskUsed,
-		DiskTotal:     diskTotal,
-		NetRxBps:      s.network.rxBps,
-		NetTxBps:      s.network.txBps,
-		NetInterface:  s.netInterface,
-		NetAvailable:  s.network.available,
+		CPUPercent:      s.lastCPU,
+		MemoryPercent:   memPercent,
+		MemoryUsed:      memUsed,
+		MemoryTotal:     memTotal,
+		DiskPercent:     diskPercent,
+		DiskUsed:        diskUsed,
+		DiskTotal:       diskTotal,
+		NetRxBps:        s.network.rxBps,
+		NetTxBps:        s.network.txBps,
+		NetInterface:    s.netInterface,
+		NetAvailable:    s.network.available,
+		CellularNetwork: s.cellular.observe(time.Now(), cellularCounters),
 	}
 }
 

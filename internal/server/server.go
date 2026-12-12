@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"net/netip"
 	"path"
 	"strings"
 	"sync"
@@ -60,10 +61,12 @@ type Options struct {
 	// ClaimCallMedia coordinates a browser audio session with a configured SIP extension.
 	ClaimCallMedia func(deviceID, callID string) (release func(), ok bool)
 	// OnCellularSIPCall hands ownership of a detected ringing call to the SIP bridge.
-	CellularSIPDeviceID string
-	OnCellularSIPCall   func(*CellularSIPCall)
-	YakPushSettings     *yakpush.Settings
-	YakPushTester       yakPushTester
+	CellularSIPDevice func(string) bool
+	OnCellularSIPCall func(*CellularSIPCall)
+	SIPSettings       sipSettingsController
+	SIPHTTPSProxyIP   netip.Addr
+	YakPushSettings   *yakpush.Settings
+	YakPushTester     yakPushTester
 	// HostNetworkInterface selects the WAN link for dashboard traffic rates.
 	HostNetworkInterface string
 }
@@ -86,12 +89,15 @@ type Server struct {
 	maxRequestBodyBytes int64
 	startedAt           time.Time
 	claimCallMedia      func(deviceID, callID string) (func(), bool)
-	cellularSIPDeviceID string
+	cellularSIPDevice   func(string) bool
 	onCellularSIPCall   func(*CellularSIPCall)
+	sipSettings         sipSettingsController
+	deviceConfigMu      sync.Mutex // Serializes modem identity changes with SIP account edits.
+	sipHTTPSProxyIP     netip.Addr
 	yakPushSettings     *yakpush.Settings
 	yakPushTester       yakPushTester
 	cellularSIPMu       sync.Mutex
-	cellularSIPRing     cellularSIPRing
+	cellularSIPRings    map[string]cellularSIPRing
 	handler             http.Handler
 	e911Sessions        *e911SessionManager
 	accessMu            sync.RWMutex
@@ -117,6 +123,7 @@ type Server struct {
 	automaticTasks      *automaticTaskScheduler
 	smsSyncMu           sync.Mutex
 	smsOtpRetentionMu   sync.Mutex // Serializes OTP policy changes with reads and pruning.
+	callProgress        cellularProgress
 	// qqBotBindMu 保护 qqBotBind：当前或最近一次 QQ 机器人接收方绑定。
 	qqBotBindMu sync.Mutex
 	qqBotBind   *qqBotBindSession
@@ -180,8 +187,10 @@ func New(options Options) (*Server, error) {
 		maxRequestBodyBytes: options.MaxRequestBodyBytes,
 		startedAt:           time.Now().UTC(),
 		claimCallMedia:      options.ClaimCallMedia,
-		cellularSIPDeviceID: options.CellularSIPDeviceID,
+		cellularSIPDevice:   options.CellularSIPDevice,
 		onCellularSIPCall:   options.OnCellularSIPCall,
+		sipSettings:         options.SIPSettings,
+		sipHTTPSProxyIP:     options.SIPHTTPSProxyIP,
 		yakPushSettings:     options.YakPushSettings,
 		yakPushTester:       options.YakPushTester,
 		e911Sessions:        newE911SessionManager(),

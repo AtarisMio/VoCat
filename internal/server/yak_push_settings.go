@@ -54,7 +54,8 @@ func (s *Server) handleYakPushTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request struct {
-		Kind string `json:"kind"`
+		Kind      string `json:"kind"`
+		Extension string `json:"extension"`
 	}
 	if err := s.decodeJSON(w, r, &request); err != nil || (request.Kind != "message" && request.Kind != "call") {
 		writeError(w, http.StatusBadRequest, "invalid_yak_test", "select a message or call test")
@@ -73,6 +74,15 @@ func (s *Server) handleYakPushTest(w http.ResponseWriter, r *http.Request) {
 	var err error
 	if request.Kind == "message" {
 		err = s.yakPushTester.TestMessage(r.Context())
+	} else if request.Extension != "" {
+		tester, ok := s.yakPushTester.(interface {
+			TestExtension(context.Context, string) error
+		})
+		if !ok {
+			err = sipbridge.ErrTestCallUnavailable
+		} else {
+			err = tester.TestExtension(r.Context(), request.Extension)
+		}
 	} else {
 		err = s.yakPushTester.TestCall(r.Context())
 	}

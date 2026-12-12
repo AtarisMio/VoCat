@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -430,6 +431,9 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 	sipOptions, err := sipbridge.FromEnvironment(os.Getenv)
 	if err != nil {
 		logger.Warn("SIP extension disabled: invalid configuration", "error", err)
+	} else if sipOptions == nil {
+		// The settings page is also the entry point on a fresh installation.
+		sipOptions = &sipbridge.Options{WebSetup: true}
 	}
 	carrierProfileDir := filepath.Join(filepath.Dir(cfg.DatabasePath), "carrier-profiles.d")
 	if err := vowifi.LoadCarrierProfileDirectory(carrierProfileDir); err != nil {
@@ -467,6 +471,11 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 	)
 	if err != nil {
 		return fmt.Errorf("configure self-signed HTTPS: %w", err)
+	}
+	if cfg.SelfSignedHTTPS {
+		if err := httpsManager.EnableForProcess(); err != nil {
+			return fmt.Errorf("enable configured HTTPS: %w", err)
+		}
 	}
 
 	// The plugin/extension system is gated behind a hidden developer-mode flag.
@@ -642,27 +651,29 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 	var sipExtension *sipbridge.Bridge
 	var yakPushSettings *yakpush.Settings
 	if sipOptions != nil {
+		sipOptions.SettingsStore = database
 		yakPushSettings = sipOptions.YakSettings
-		lookupCtx, cancelLookup := context.WithTimeout(pollContext, 3*time.Second)
-		_, lookupErr := database.Device(lookupCtx, sipOptions.DeviceID)
-		cancelLookup()
-		if lookupErr != nil {
-			logger.Warn("SIP extension disabled: configured device is unavailable", "error", lookupErr)
-		} else {
-			sipExtension, err = sipbridge.Start(pollContext, *sipOptions, vowifiManager, logger)
-			if err != nil {
-				logger.Warn("SIP extension disabled: listener startup failed", "error", err)
-			}
+		sipExtension, err = sipbridge.Start(pollContext, *sipOptions, vowifiManager, logger)
+		if err != nil {
+			logger.Warn("SIP extension disabled: listener startup failed", "error", err)
 		}
 	}
 
-	var cellularSIPDeviceID string
+	var cellularSIPDevice func(string) bool
 	var onCellularSIPCall func(*server.CellularSIPCall)
 	cellularSIPEnabled, _ := strconv.ParseBool(strings.TrimSpace(os.Getenv("VOCAT_SIP_CELLULAR_ENABLED")))
-	if cellularSIPEnabled && sipExtension != nil {
-		cellularSIPDeviceID = sipOptions.DeviceID
+	if sipExtension != nil && (cellularSIPEnabled || (sipOptions.WebSetup && strings.TrimSpace(os.Getenv("VOCAT_SIP_CELLULAR_ENABLED")) == "")) {
+		cellularSIPDevice = sipExtension.HasDevice
 		onCellularSIPCall = func(call *server.CellularSIPCall) {
 			sipExtension.IncomingCellular(call.DeviceID, call.ID, call.Caller, call)
+		}
+	}
+	var sipProxy netip.Addr
+	if ip := strings.TrimSpace(os.Getenv("VOCAT_SIP_HTTPS_PROXY_IP")); ip != "" {
+		if parsed, parseErr := netip.ParseAddr(ip); parseErr == nil && (parsed.IsLoopback() || parsed.IsPrivate()) {
+			sipProxy = parsed.Unmap()
+		} else {
+			logger.Warn("Ignoring invalid SIP HTTPS proxy IP")
 		}
 	}
 	handler, err := server.New(server.Options{
@@ -683,10 +694,12 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 		HTTPS:                httpsManager,
 		MCP:                  mcpHandlers,
 		ClaimCallMedia:       sipExtension.ClaimMedia,
-		CellularSIPDeviceID:  cellularSIPDeviceID,
+		CellularSIPDevice:    cellularSIPDevice,
 		OnCellularSIPCall:    onCellularSIPCall,
 		YakPushSettings:      yakPushSettings,
 		YakPushTester:        sipExtension,
+		SIPSettings:          sipExtension,
+		SIPHTTPSProxyIP:      sipProxy,
 		HostNetworkInterface: os.Getenv("VOCAT_HOST_WAN_INTERFACE"),
 	})
 	if err != nil {
@@ -715,8 +728,13 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 	handler.StartCellularDataReconciler(pollContext)
 	handler.StartTelegramBot(pollContext)
 	handler.StartSMSNotificationDispatchers(pollContext)
+	if sipExtension != nil && cellularSIPDevice != nil {
+		sipExtension.SetCellularDialer(func(ctx context.Context, deviceID, number string, ringing func()) (sipbridge.CellularCall, error) {
+			return handler.DialCellularSIP(ctx, deviceID, number, ringing)
+		})
+	}
 	if sipExtension != nil && (sipOptions.YakSMS || yakPushSettings != nil) {
-		handler.StartYakSMSNotifications(pollContext, sipOptions.DeviceID, sipExtension.NotifySMS)
+		handler.StartYakSMSNotifications(pollContext, sipExtension.NotifyDeviceSMS)
 	}
 	go handler.StartCellularCallMonitor(pollContext)
 	handler.StartAutomaticTasks(pollContext)
@@ -822,11 +840,11 @@ func configureDeviceBackends(
 	logger *slog.Logger,
 	database *store.Store,
 	manager *device.Manager,
-) {
+) []store.Device {
 	configs, err := database.ListDevices(ctx)
 	if err != nil {
 		logger.Warn("configure device backends: list devices", "error", err)
-		return
+		return nil
 	}
 	mapper := integration.ATMapper{Store: database, Devices: manager}
 	for _, config := range configs {
@@ -847,6 +865,7 @@ func configureDeviceBackends(
 			logger.Warn("configure eSIM transport", "device_id", config.ID, "transport", config.ESIMTransport, "error", err)
 		}
 	}
+	return configs
 }
 
 // restoreDefaultCellularRadios applies an explicitly saved cellular policy
@@ -1548,6 +1567,95 @@ func persistLogsToStore(
 	}
 }
 
+type ec20PathProbe interface {
+	List() []device.Device
+	ExecuteAT(context.Context, string, string) (modem.Response, error)
+}
+
+func ec20Paths(candidate modem.Candidate) store.EC20Paths {
+	return store.EC20Paths{
+		Interface: candidate.NetworkInterface, ControlDevice: candidate.QMIControl,
+		ATPort: candidate.ATPort.OpenPath(), USBPath: candidate.USBPath,
+	}
+}
+
+// The Linux node names can be reused by a different modem between discovery
+// and the end of the refresh. Check the complete enumeration and identity
+// before probing, then again before committing the new binding.
+func currentEC20(entries []device.Device, scanned device.Device, snapshot *device.Snapshot) bool {
+	found := false
+	paths := ec20Paths(scanned.Candidate)
+	for _, entry := range entries {
+		if !entry.Discovered {
+			continue
+		}
+		if entry.ID != scanned.ID {
+			if entry.Snapshot != nil && entry.Snapshot.IMEI == snapshot.IMEI ||
+				entry.Candidate.NetworkInterface == paths.Interface || entry.Candidate.QMIControl == paths.ControlDevice ||
+				entry.Candidate.ATPort.OpenPath() == paths.ATPort || entry.Candidate.USBPath == paths.USBPath {
+				return false
+			}
+			continue
+		}
+		if found || entry.Candidate.DiscoveryIssue != "" || entry.Candidate.USBGeneration != scanned.Candidate.USBGeneration ||
+			entry.Candidate.VendorID != scanned.Candidate.VendorID || entry.Candidate.ProductID != scanned.Candidate.ProductID ||
+			ec20Paths(entry.Candidate) != paths || entry.Snapshot == nil || !entry.Snapshot.Responsive ||
+			entry.Snapshot.DeviceID != snapshot.DeviceID || entry.Snapshot.Port != snapshot.Port ||
+			entry.Snapshot.IMEI != snapshot.IMEI || !entry.Snapshot.UpdatedAt.Equal(snapshot.UpdatedAt) {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+func refreshEC20Paths(
+	ctx context.Context,
+	database *store.Store,
+	manager ec20PathProbe,
+	configs []store.Device,
+	scanned device.Device,
+	snapshot *device.Snapshot,
+) error {
+	candidate := scanned.Candidate
+	paths := ec20Paths(candidate)
+	bus, number, _ := strings.Cut(candidate.USBGeneration, ":")
+	busID, busErr := strconv.Atoi(bus)
+	deviceID, deviceErr := strconv.Atoi(number)
+	if !scanned.Discovered || scanned.ID == "" || candidate.DiscoveryIssue != "" ||
+		!modem.IsQuectelUSBModem(candidate.VendorID) || candidate.ProductID != "0125" ||
+		busErr != nil || busID <= 0 || deviceErr != nil || deviceID <= 0 ||
+		paths.Interface == "" || paths.ControlDevice == "" || paths.ATPort == "" || paths.USBPath == "" ||
+		snapshot == nil || !snapshot.Responsive || snapshot.UpdatedAt.IsZero() ||
+		snapshot.DeviceID != scanned.ID || snapshot.Port != paths.ATPort ||
+		len(snapshot.IMEI) != 15 || strings.Trim(snapshot.IMEI, "0123456789") != "" {
+		return nil
+	}
+	var saved *store.Device
+	for i := range configs {
+		if configs[i].ModemIMEI == snapshot.IMEI {
+			if saved != nil {
+				return nil
+			}
+			saved = &configs[i]
+		}
+	}
+	if saved == nil || saved.DeviceType != store.DeviceTypePCIeEC20EC25 || saved.DeviceBackend != "qmi" ||
+		paths == saved.EC20Paths() || !currentEC20(manager.List(), scanned, snapshot) {
+		return nil
+	}
+	// A snapshot may reuse a cached IMEI after a transient read failure.
+	// Confirm it on the current physical endpoint only when the paths moved.
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	reply, err := manager.ExecuteAT(probeCtx, scanned.ID, "AT+CGSN")
+	if err != nil || !reply.OK() || modem.ParseIMEI(reply) != snapshot.IMEI || !currentEC20(manager.List(), scanned, snapshot) {
+		return nil
+	}
+	_, err = database.RefreshEC20Paths(ctx, *saved, paths)
+	return err
+}
+
 func pollDeviceSnapshots(
 	ctx context.Context,
 	logger *slog.Logger,
@@ -1577,6 +1685,7 @@ func pollDeviceSnapshots(
 	}
 	lastFullRefresh := time.Time{}
 	refresh := func() {
+		var configs []store.Device
 		fullRefresh := time.Since(lastFullRefresh) >= 30*time.Second
 		if fullRefresh {
 			lastFullRefresh = time.Now()
@@ -1589,7 +1698,7 @@ func pollDeviceSnapshots(
 			}
 			// Hotplug can replace the physical discovery ID. Rebind each configured
 			// device's selected QMI/AT control plane before collecting its snapshot.
-			configureDeviceBackends(ctx, logger, database, manager)
+			configs = configureDeviceBackends(ctx, logger, database, manager)
 		}
 		entries := manager.List()
 		// Each physical modem owns its own operation lock. Refresh them in
@@ -1597,7 +1706,8 @@ func pollDeviceSnapshots(
 		// and identity updates for every other modem by 30 seconds at a time.
 		var refreshGroup sync.WaitGroup
 		refreshSlots := make(chan struct{}, 4)
-		for _, entry := range entries {
+		refreshed := make([]*device.Snapshot, len(entries))
+		for i, entry := range entries {
 			if !entry.Discovered || entry.Candidate.DiscoveryIssue != "" || (!entry.Candidate.HasATPort() && entry.Candidate.HardwareKind != pcsc.HardwareKind) {
 				continue
 			}
@@ -1630,10 +1740,19 @@ func pollDeviceSnapshots(
 					enforceCardRegion(ctx, logger, database, manager, entry.ID, &snapshot)
 					enforceDefaultSafeCardPolicy(ctx, logger, database, manager, entry.ID, &snapshot)
 					recoverRegistration(entry, snapshot, recoveryTracker.observe(entry.ID, &snapshot, time.Now()))
+					refreshed[i] = &snapshot
 				}
 			}()
 		}
 		refreshGroup.Wait()
+		// Resolve only after all siblings have had a chance to report their IMEIs.
+		for i, snapshot := range refreshed {
+			if snapshot != nil && len(configs) > 0 && ctx.Err() == nil {
+				if err := refreshEC20Paths(ctx, database, manager, configs, entries[i], snapshot); err != nil {
+					logger.Warn("refresh EC20 hardware paths", "device_id", entries[i].ID, "error", err)
+				}
+			}
+		}
 	}
 	refresh()
 	ticker := time.NewTicker(5 * time.Second)
@@ -1915,10 +2034,8 @@ func (r *cardPolicyReconciler) reconcileDevice(ctx context.Context, configuredID
 // block survives restarts and can be lifted when an allowed card is detected.
 const cardPolicySourceRegionBlock = "auto_region_block"
 
-// enforceCardRegion applies the regional service policy for one refreshed
-// device. A SIM whose IMSI home MCC is blocked (mainland China, 460/461) is
-// denied service: the radio is forced into airplane mode and a blocking card
-// policy is persisted. The check is fail-open — it only acts on a positively
+// enforceCardRegion applies the regional radio policy for one refreshed
+// device. The check is fail-open — it only acts on a positively
 // read blocked IMSI — and the lift path only runs once the current card is
 // positively confirmed to be allowed, so an unreadable IMSI never causes a
 // block or a spurious restore.
@@ -1938,7 +2055,13 @@ func enforceCardRegion(
 		// Region unknown: hold the current state rather than block or restore.
 		return
 	}
-	if reason := device.RegionBlockReason(imsi); reason != "" {
+	reason, voiceOnly := device.CellularRadioPolicy(snapshot)
+	if voiceOnly {
+		// Preserve existing per-card settings. The normal flight-mode action
+		// changes a previous automatic RF-off policy into explicit user intent.
+		return
+	}
+	if reason != "" {
 		if !snapshot.FlightMode {
 			flightContext, cancelFlight := context.WithTimeout(ctx, flightModeTransitionTimeout)
 			_, err := manager.SetFlight(flightContext, id, true)
@@ -1961,24 +2084,24 @@ func enforceCardRegion(
 			policy.AirplaneEnabled = true
 			policy.Source = cardPolicySourceRegionBlock
 			if policyErr != nil && ctx.Err() == nil {
-				logger.Warn("region block: failed to read card policy", "device_id", id, "iccid", snapshot.ICCID, "error", policyErr)
+				logger.Warn("region block: failed to read card policy", "device_id", id, "error", policyErr)
 			} else if err := database.UpsertCardPolicy(ctx, policy); err != nil && ctx.Err() == nil {
 				logger.Warn(
 					"region block: failed to persist card policy",
-					"device_id", id, "iccid", snapshot.ICCID, "error", err,
+					"device_id", id, "error", err,
 				)
 			}
 		}
 		logger.Warn(
 			"blocked SIM detected; service disabled and radio forced off",
-			"device_id", id, "iccid", snapshot.ICCID, "imsi", imsi, "reason", reason,
+			"device_id", id, "reason", reason,
 		)
 		return
 	}
 	liftCardRegionBlock(ctx, logger, database, manager, id, snapshot)
 }
 
-// liftCardRegionBlock removes the regional marker once an allowed SIM is
+// liftCardRegionBlock removes only the current SIM's marker once its region is
 // confirmed. It deliberately does not restore RF: the replacement SIM is
 // picked up by enforceDefaultSafeCardPolicy and remains in airplane/VoWiFi
 // mode until an explicit user action.
@@ -1990,34 +2113,27 @@ func liftCardRegionBlock(
 	id string,
 	snapshot *device.Snapshot,
 ) {
-	policies, err := database.ListCardPolicies(ctx)
+	if snapshot == nil || !snapshot.SIMReady {
+		return
+	}
+	iccid := strings.TrimSpace(snapshot.ICCID)
+	imsi := strings.TrimSpace(snapshot.IMSI)
+	// RegionBlockReason also returns empty for an unknown IMSI. Require the
+	// same digit range as the snapshot reader and exclude placeholder profiles.
+	if iccid == "" || len(imsi) < 10 || len(imsi) > 18 || strings.Trim(imsi, "0123456789") != "" ||
+		device.IsPlaceholderIMSI(imsi) || device.RegionBlockReason(imsi) != "" {
+		return
+	}
+	removed, err := database.DeleteCardPolicyIfSource(ctx, iccid, cardPolicySourceRegionBlock)
 	if err != nil {
 		if ctx.Err() == nil {
-			logger.Warn("region block: failed to list card policies", "error", err)
+			logger.Warn("region block: failed to clear auto policy", "device_id", id, "error", err)
 		}
 		return
 	}
-	outstanding := make([]store.CardPolicy, 0, 1)
-	for _, policy := range policies {
-		if policy.Source == cardPolicySourceRegionBlock {
-			outstanding = append(outstanding, policy)
-		}
+	if removed {
+		logger.Info("region marker removed; allowed SIM remains RF protected", "device_id", id)
 	}
-	if len(outstanding) == 0 {
-		return
-	}
-	for _, policy := range outstanding {
-		if err := database.DeleteCardPolicy(ctx, policy.ICCID); err != nil && ctx.Err() == nil {
-			logger.Warn(
-				"region block: failed to clear auto policy",
-				"iccid", policy.ICCID, "error", err,
-			)
-		}
-	}
-	logger.Info(
-		"region marker removed; allowed SIM remains RF protected",
-		"device_id", id, "iccid", snapshot.ICCID, "imsi", snapshot.IMSI,
-	)
 }
 
 func firstNonEmpty(values ...string) string {

@@ -36,9 +36,12 @@ func TestYakSMSDeliversOnlyCompleteInboundMessagesFromItsDevice(t *testing.T) {
 	}
 	server := &Server{store: database, logger: regionTestLogger()}
 	received := make(chan [2]string, 3)
-	server.StartYakSMSNotifications(ctx, "ec20", func(_ context.Context, sender, body string) error {
+	server.StartYakSMSNotifications(ctx, func(_ context.Context, deviceID, label, sender, body string) (bool, error) {
+		if deviceID != "ec20" {
+			return false, nil
+		}
 		received <- [2]string{sender, body}
-		return nil
+		return true, nil
 	})
 	select {
 	case got := <-received:

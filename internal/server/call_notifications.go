@@ -335,6 +335,7 @@ func (s *Server) pollCellularCalls(ctx context.Context) {
 		}
 		entry, physicalID, present := s.physicalForConfig(config)
 		if !present {
+			s.callProgress.disconnected(s.logger, config.ID)
 			s.clearCellularSIPRing(config.ID)
 			continue
 		}
@@ -354,6 +355,7 @@ func (s *Server) pollCellularCalls(ctx context.Context) {
 		if err != nil || !response.OK() {
 			continue
 		}
+		s.callProgress.observe(s.logger, config.ID, response)
 		s.forwardCellularSIPCall(ctx, config, physicalID, response)
 		calls := parseCLCC(response)
 		for _, call := range calls {

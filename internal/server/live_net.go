@@ -27,6 +27,7 @@ type netIfSample struct {
 // liveNetDevice holds the per-device sampling state used to derive rates and
 // trailing-window totals from cumulative interface counters.
 type liveNetDevice struct {
+	link    string
 	prev    netIfSample
 	hasPrev bool
 	window  []netIfSample
@@ -57,7 +58,7 @@ func newLiveNetTracker() *liveNetTracker {
 // sample reads the interface's current counters and addresses and returns the
 // device's live network state. Interface addresses resolve even on the first
 // call; rates and totals need a second reading, reported as waiting_sample.
-func (t *liveNetTracker) sample(deviceID, iface string, now time.Time) liveNetResult {
+func (t *liveNetTracker) sample(deviceID, iface, generation string, now time.Time) liveNetResult {
 	ipv4 := netIfAddrs(iface)
 	rxCum, txCum, err := netIfCounters(iface)
 	if err != nil {
@@ -69,9 +70,9 @@ func (t *liveNetTracker) sample(deviceID, iface string, now time.Time) liveNetRe
 		t.mu.Unlock()
 		return liveNetResult{ipv4: ipv4, status: "stale"}
 	}
-	rxRate, txRate, minuteRx, minuteTx, status := t.record(deviceID, rxCum, txCum, now)
+	rxRate, txRate, minuteRx, minuteTx, status := t.recordLink(deviceID, iface+"|"+generation, rxCum, txCum, now)
 	return liveNetResult{
-		ipv4: ipv4,
+		ipv4:   ipv4,
 		rxRate: rxRate, txRate: txRate,
 		minuteRx: minuteRx, minuteTx: minuteTx,
 		status: status,
@@ -82,12 +83,16 @@ func (t *liveNetTracker) sample(deviceID, iface string, now time.Time) liveNetRe
 // and returns the derived rates and trailing-window totals. It is pure (no
 // interface I/O) so the rate/window logic is unit-testable.
 func (t *liveNetTracker) record(deviceID string, rxCum, txCum uint64, now time.Time) (rxRate, txRate float64, minuteRx, minuteTx int64, status string) {
+	return t.recordLink(deviceID, "", rxCum, txCum, now)
+}
+
+func (t *liveNetTracker) recordLink(deviceID, link string, rxCum, txCum uint64, now time.Time) (rxRate, txRate float64, minuteRx, minuteTx int64, status string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	d := t.devices[deviceID]
-	if d == nil {
-		d = &liveNetDevice{}
+	if d == nil || d.link != link {
+		d = &liveNetDevice{link: link}
 		t.devices[deviceID] = d
 	}
 	current := netIfSample{at: now, rxCum: rxCum, txCum: txCum}

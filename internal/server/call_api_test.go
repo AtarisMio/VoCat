@@ -85,6 +85,9 @@ func TestCallsReportsBrowserAudioCapabilityWithoutAnActiveCall(t *testing.T) {
 			recorder := httptest.NewRecorder()
 			request := httptest.NewRequest(http.MethodGet, "/api/devices/ec20/calls", nil)
 			server.handleCalls(recorder, request, store.Device{ID: "ec20"}, "modem-1")
+			if got := recorder.Header().Get("Cache-Control"); got != "no-store" {
+				t.Fatalf("call state may be cached: Cache-Control = %q", got)
+			}
 			var response struct {
 				Data struct {
 					Transport             string            `json:"transport"`

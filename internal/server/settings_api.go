@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"vocat/internal/device"
+	"vocat/internal/modem"
 	"vocat/internal/store"
 )
 
@@ -92,6 +93,9 @@ func (s *Server) routeSettingsAPI(
 	switch cleanPath {
 	case "settings/notifications":
 		s.handleNotificationSettings(w, r)
+		return true
+	case "settings/sip", "settings/sip/device", "settings/sip/setup", "settings/sip/certificates", "settings/sip/client-certificate":
+		s.handleSIPSettings(w, r, cleanPath)
 		return true
 	case "settings/yak-push":
 		s.handleYakPushSettings(w, r)
@@ -1660,14 +1664,9 @@ func (s *Server) liveCardPolicyFlags(ctx context.Context, iccid string) (vowifi,
 }
 
 func (s *Server) handleCardPolicy(w http.ResponseWriter, r *http.Request, iccid string) {
-	iccid = strings.TrimSpace(iccid)
-	if !validICCID(iccid) {
-		writeError(
-			w,
-			http.StatusBadRequest,
-			"invalid_iccid",
-			"ICCID must contain between 10 and 32 decimal digits",
-		)
+	iccid = cardICCIDKey(strings.TrimSpace(iccid))
+	if iccid == "" {
+		writeError(w, http.StatusBadRequest, "invalid_iccid", invalidCardICCID)
 		return
 	}
 	switch r.Method {
@@ -1912,9 +1911,9 @@ func (s *Server) decodeCardAPNProfilePayload(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleCardAPNProfiles(w http.ResponseWriter, r *http.Request, iccid, profileID string) {
-	iccid = strings.TrimSpace(iccid)
-	if !validICCID(iccid) {
-		writeError(w, http.StatusBadRequest, "invalid_iccid", "ICCID must contain between 10 and 32 decimal digits")
+	iccid = cardICCIDKey(strings.TrimSpace(iccid))
+	if iccid == "" {
+		writeError(w, http.StatusBadRequest, "invalid_iccid", invalidCardICCID)
 		return
 	}
 	if profileID != "" {
@@ -2083,16 +2082,17 @@ func decimalLength(value string, minimum, maximum int) bool {
 	return true
 }
 
+const invalidCardICCID = "ICCID must have 10 to 32 digits or 20 characters starting with 89, with one internal F and otherwise decimal digits"
+
+func cardICCIDKey(value string) string {
+	if decimalLength(value, 10, 32) {
+		return value
+	}
+	return modem.EmbeddedFICCID(value)
+}
+
 func validICCID(value string) bool {
-	if len(value) < 10 || len(value) > 32 {
-		return false
-	}
-	for _, character := range value {
-		if character < '0' || character > '9' {
-			return false
-		}
-	}
-	return true
+	return cardICCIDKey(value) != ""
 }
 
 func normalizeCustomPhoneNumber(value string) (string, error) {
