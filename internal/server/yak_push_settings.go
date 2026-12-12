@@ -7,11 +7,13 @@ import (
 	"net/netip"
 
 	"vocat/internal/sipbridge"
+	"vocat/internal/sipbridge/endpoint"
 	"vocat/internal/sipbridge/yakpush"
 )
 
 type yakPushTester interface {
 	TestMessage(context.Context) error
+	TestExtensionMessage(context.Context, string) error
 	TestCall(context.Context) error
 }
 
@@ -72,7 +74,9 @@ func (s *Server) handleYakPushTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var err error
-	if request.Kind == "message" {
+	if request.Kind == "message" && request.Extension != "" {
+		err = s.yakPushTester.TestExtensionMessage(r.Context(), request.Extension)
+	} else if request.Kind == "message" {
 		err = s.yakPushTester.TestMessage(r.Context())
 	} else if request.Extension != "" {
 		tester, ok := s.yakPushTester.(interface {
@@ -87,6 +91,10 @@ func (s *Server) handleYakPushTest(w http.ResponseWriter, r *http.Request) {
 		err = s.yakPushTester.TestCall(r.Context())
 	}
 	if err != nil {
+		if errors.Is(err, endpoint.ErrMessageOffline) {
+			writeError(w, http.StatusConflict, "yak_message_offline", "register the selected SIP account over TLS before testing")
+			return
+		}
 		if errors.Is(err, sipbridge.ErrTestCallBusy) {
 			writeError(w, http.StatusConflict, "yak_test_busy", "the SIP extension is handling another call")
 			return

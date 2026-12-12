@@ -59,7 +59,6 @@ type Bridge struct {
 	dialCellular CellularDialer
 	logger       *slog.Logger
 	push         *yakpush.Client
-	pushHost     string
 	pushSettings *yakpush.Settings
 
 	mu       sync.Mutex
@@ -85,7 +84,7 @@ func Start(ctx context.Context, options Options, ims IMSCalls, logger *slog.Logg
 	}
 	b := &Bridge{
 		ctx: ctx, deviceID: options.DeviceID, ims: ims, logger: logger,
-		push: options.YakPush, pushHost: pushHost, pushSettings: options.YakSettings,
+		push: options.YakPush, pushSettings: options.YakSettings,
 	}
 	if err := b.startListener(options); err != nil {
 		return nil, err
@@ -95,30 +94,6 @@ func Start(ctx context.Context, options Options, ims IMSCalls, logger *slog.Logg
 		return dialExtension(ctx, b.listener.service, extension, b.listener.mediaRoute(), caller, pushHost, b.push, b.pushSettings, logger)
 	}
 	return b, nil
-}
-
-// NotifySMS delivers a decoded SMS to the explicitly configured self-hosted
-// Yak push server. It does not use the public call wake relay.
-func (b *Bridge) NotifySMS(ctx context.Context, sender, message string) error {
-	_, err := b.sendSMS(ctx, sender, message)
-	return err
-}
-func (b *Bridge) sendSMS(ctx context.Context, sender, message string) (bool, error) {
-	if b == nil || b.push == nil || !b.push.SupportsMessage() {
-		return false, errors.New("self-hosted Yak message push is unavailable")
-	}
-	sent := false
-	notify := func() error {
-		err := b.push.NotifyMessage(ctx, pushURI(sender, b.pushHost), message)
-		sent = err == nil
-		return err
-	}
-	if b.pushSettings != nil {
-		err := b.pushSettings.WithSMS(ctx, notify)
-		return sent, err
-	}
-	err := notify()
-	return sent, err
 }
 
 // Incoming queues ringing without blocking the carrier's SIP receive loop.
@@ -515,12 +490,16 @@ func dialExtension(ctx context.Context, service *endpoint.Endpoint, extension st
 }
 
 func pushURI(sender, host string) string {
+	return "sip:" + sipSender(sender) + "@" + host
+}
+
+func sipSender(sender string) string {
 	if sender == "" || len(sender) > 64 || strings.ContainsFunc(sender, func(r rune) bool {
 		return !((r >= '0' && r <= '9') || (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || strings.ContainsRune("+._~-", r))
 	}) {
 		sender = "anonymous"
 	}
-	return "sip:" + sender + "@" + host
+	return sender
 }
 
 func cancelOnNewBinding(ctx context.Context, cancel context.CancelFunc, service *endpoint.Endpoint, extension string, previous endpoint.Binding) {

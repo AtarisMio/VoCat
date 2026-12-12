@@ -12,47 +12,6 @@ import (
 	"vocat/internal/store"
 )
 
-func TestYakSMSDeliversOnlyCompleteInboundMessagesFromItsDevice(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-	database, err := store.Open(ctx, ":memory:")
-	if err != nil {
-		cancel()
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { cancel(); _ = database.Close() })
-	for _, id := range []string{"ec20", "other"} {
-		if err := database.UpsertDevice(ctx, store.Device{ID: id, Name: id}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, message := range []store.SMSMessage{
-		{DeviceID: "other", Peer: "Example", Direction: "inbound", Body: "different device"},
-		{DeviceID: "ec20", Peer: "Example", Direction: "outbound", Body: "never forward outgoing"},
-		{DeviceID: "ec20", Peer: "Example", Direction: "inbound", Body: "测试短信"},
-	} {
-		if _, err := database.SaveSMSMessage(ctx, message); err != nil {
-			t.Fatal(err)
-		}
-	}
-	server := &Server{store: database, logger: regionTestLogger()}
-	received := make(chan [2]string, 3)
-	server.StartYakSMSNotifications(ctx, func(_ context.Context, deviceID, label, sender, body string) (bool, error) {
-		if deviceID != "ec20" {
-			return false, nil
-		}
-		received <- [2]string{sender, body}
-		return true, nil
-	})
-	select {
-	case got := <-received:
-		if want := [2]string{"Example", "测试短信"}; got != want {
-			t.Fatalf("unexpected Yak notification: %q, want %q", got, want)
-		}
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-}
-
 func TestSMSNotificationTextMatchesUserFacingTemplate(t *testing.T) {
 	location := time.FixedZone("UTC+8", 8*60*60)
 	previousLocation := time.Local

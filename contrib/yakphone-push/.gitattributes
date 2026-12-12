@@ -1,0 +1,2 @@
+# Unified diffs prefix tab-indented context lines with one space.
+native-alert.patch text eol=lf whitespace=-space-before-tab

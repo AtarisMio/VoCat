@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"vocat/internal/sipbridge/endpoint"
 	"vocat/internal/sipbridge/yakpush"
 	"vocat/internal/store"
 )
@@ -114,37 +115,62 @@ func TestSecondaryIncomingPinnedToExtension(t *testing.T) {
 	}
 }
 
-func TestYakSMSIncludesSourceAndNeverFallsBack(t *testing.T) {
+func TestYakSMSNeverFallsBack(t *testing.T) {
 	_, b, u := accountsFixture(t)
 	u.AdditionalExtensions[1].Enabled = false
 	if _, err := b.Apply(u); err != nil {
 		t.Fatal(err)
 	}
-	messages := make(chan string, 4)
+	if got := b.SMSRoute("cell-a", "push"); got.Extension != "" {
+		t.Fatal("plaintext SIP accepted")
+	}
+	// A stopped TLS listener may retain pending references, never send.
+	b.listener.service.Close()
+	b.listener.current.Transport = "tls"
+	for _, id := range []string{"unknown", "cell-b"} {
+		if got := b.SMSRoute(id, "push"); got.Extension != "" {
+			t.Fatal("unexpected fallback")
+		}
+	}
+	route := b.SMSRoute("cell-a", "push")
+	if route.Extension != "1002" || route.Registered || route.Revision == "" || route.Revision == b.listener.current.AdditionalExtensions[0].Verifier {
+		t.Fatal("wrong recipient snapshot")
+	}
+	if route.Revision == b.SMSRoute("cell-a", "replacement").Revision {
+		t.Fatal("replacement phone inherited queue")
+	}
+	b.listener.current.AdditionalExtensions[0].Verifier = rand.Text()
+	if route.Revision == b.SMSRoute("cell-a", "push").Revision {
+		t.Fatal("replacement credentials inherited queue")
+	}
+	if err := b.SendDeviceSMS(t.Context(), route, "sender", "body"); !errors.Is(err, endpoint.ErrMessageOffline) {
+		t.Fatal("sent to a stale route")
+	}
+}
+
+func TestYakSMSInvalidSenderOnlyAnonymizesTheAddress(t *testing.T) {
+	for sender, want := range map[string]string{"+12345": "+12345", "Example": "Example", "示例品牌": "anonymous", "name@host": "anonymous", "bad\r\nInjected": "anonymous"} {
+		if sipSender(sender) != want {
+			t.Error("unsafe or altered sender")
+		}
+	}
+}
+
+func TestYakSMSAlertNeverPostsMessage(t *testing.T) {
+	calls := make(chan bool, 2)
 	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var p struct {
-			Body string `json:"body"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
-			t.Error(err)
-		}
-		messages <- p.Body
-		w.WriteHeader(204)
+		var p map[string]any
+		calls <- r.URL.Path == "/v1/alert" && r.Method == "POST" && r.Header.Get("Authorization") != "" && json.NewDecoder(r.Body).Decode(&p) == nil && p != nil && len(p) == 0
+		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer relay.Close()
-	var err error
-	b.push, err = yakpush.NewSelfHosted(relay.URL, rand.Text()+rand.Text())
+	client, err := yakpush.NewSelfHosted(relay.URL, rand.Text()+rand.Text())
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, device := range []string{"cell-b", "unknown", "cell-a"} {
-		sent, err := b.NotifyDeviceSMS(t.Context(), device, "移动", "test", "hello")
-		if err != nil || sent != (device == "cell-a") {
-			t.Fatalf("unexpected SMS status on %s: %v", device, err)
-		}
-	}
-	if len(messages) != 1 || <-messages != "[移动 · 1002] hello" {
-		t.Fatal("incorrect SMS route or label")
+	b := &Bridge{push: client}
+	if err := b.AlertSMS(t.Context()); err != nil || len(calls) != 1 || !<-calls {
+		t.Fatal("offline alert must use only an empty payload", err)
 	}
 }
 

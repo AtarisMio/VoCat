@@ -35,10 +35,10 @@ func TestManagedSMSWaitsForCurrentRelaySettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bridge := &Bridge{push: client, pushHost: "localhost", pushSettings: settings}
+	bridge := &Bridge{push: client, pushSettings: settings}
 	notify := func(ctx context.Context, want int32) {
 		t.Helper()
-		if err := bridge.NotifySMS(ctx, "VoCat", "test"); err != nil {
+		if err := bridge.AlertSMS(ctx); err != nil && err != ErrSMSNotReady {
 			t.Fatal(err)
 		}
 		if got := requests.Load(); got != want {

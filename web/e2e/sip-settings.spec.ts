@@ -150,29 +150,53 @@ test("switching devices clears unsaved credentials and loads the selected accoun
   expect(saves).toEqual([{ ...mobile, revision: "current", password: "" }]);
 });
 
-test("offers only saved enabled SIP extensions as Yak test call targets", async ({ page }) => {
+test("shares the enabled Yak extension between SMS and call tests, excluding lock-screen alerts", async ({ page }) => {
   const { card } = await mockSIPSettings(page, {
     ...multi, additional_extensions: [
       ...multi.additional_extensions, { ...mobile, device_id: "usb-3", extension: "6003", enabled: false },
     ],
   }, devices);
-  const calls: unknown[] = [];
+  const requests: unknown[] = [];
   await page.route("**/api/settings/yak-push", route => route.fulfill({ json: { data: {
     available: true, configured: true, calls_enabled: true, sms_enabled: true, state: "ready",
   } } }));
   await page.route("**/api/settings/yak-push/test", route => {
-    calls.push(route.request().postDataJSON());
-    return route.fulfill({ json: { data: { kind: "call", success: true } } });
+    const body = route.request().postDataJSON();
+    requests.push(body);
+    return route.fulfill({ json: { data: { kind: body.kind, success: true } } });
   });
   await page.goto("/settings");
   await expect(card.getByRole("link", { name: /Modem B/ })).toContainText("6002");
   const yak = page.getByRole("region", { name: /YakPhone 自建推送/ });
-  const select = yak.getByLabel("测试来电分机");
+  const select = yak.getByLabel("测试分机");
   await expect(select.getByRole("option")).toHaveCount(2);
   await select.selectOption("6002");
+  await yak.getByRole("button", { name: "发送测试消息" }).click();
+  await expect(yak.getByText("分机 6002 已确认收到测试消息。")).toBeVisible();
   await yak.getByRole("button", { name: "拨打测试电话" }).click();
   await expect(yak.getByText("测试电话已接通。")).toBeVisible();
-  expect(calls).toEqual([{ kind: "call", extension: "6002" }]);
+  await yak.getByRole("button", { name: "测试锁屏提醒" }).click();
+  await expect(yak.getByText("锁屏提醒已提交给推送服务。")).toBeVisible();
+  expect(requests).toEqual([
+    { kind: "message", extension: "6002" }, { kind: "call", extension: "6002" }, { kind: "message" },
+  ]);
+});
+
+test("allows a Yak message test without call wake-ups and explains how to register an offline extension", async ({ page }) => {
+  await mockSIPSettings(page, multi, devices);
+  await page.route("**/api/settings/yak-push", route => route.fulfill({ json: { data: {
+    available: true, configured: true, calls_enabled: false, sms_enabled: true, state: "ready",
+  } } }));
+  await page.route("**/api/settings/yak-push/test", route => {
+    expect(route.request().postDataJSON()).toEqual({ kind: "message", extension: "6002" });
+    return route.fulfill({ status: 409, json: { error: { code: "yak_message_offline" } } });
+  });
+  await page.goto("/settings");
+  const yak = page.getByRole("region", { name: /YakPhone 自建推送/ });
+  await expect(yak.getByRole("button", { name: "拨打测试电话" })).toBeDisabled();
+  await yak.getByLabel("测试分机").selectOption("6002");
+  await yak.getByRole("button", { name: "发送测试消息" }).click();
+  await expect(yak.getByRole("alert")).toHaveText("请打开 YakPhone，等待分机 6002 通过 TLS 注册后再试。");
 });
 
 test("updates the listener without transmitting any device credentials", async ({ page }) => {

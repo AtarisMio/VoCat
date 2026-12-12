@@ -734,7 +734,7 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 		})
 	}
 	if sipExtension != nil && (sipOptions.YakSMS || yakPushSettings != nil) {
-		handler.StartYakSMSNotifications(pollContext, sipExtension.NotifyDeviceSMS)
+		handler.StartYakSMSNotifications(pollContext, sipExtension)
 	}
 	go handler.StartCellularCallMonitor(pollContext)
 	handler.StartAutomaticTasks(pollContext)

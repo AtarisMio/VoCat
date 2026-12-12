@@ -216,19 +216,3 @@ func (b *Bridge) routeLocked(extension string) (savedExtension, bool) {
 	}
 	return savedExtension{}, false
 }
-
-// Do not leak the hardware ID or the receiving phone number into a notification.
-func (b *Bridge) NotifyDeviceSMS(ctx context.Context, deviceID, label, sender, message string) (bool, error) {
-	extension := b.ExtensionForDevice(deviceID)
-	if extension == "" {
-		return false, nil
-	}
-	label = strings.Join(strings.Fields(label), " ")
-	if len([]rune(label)) > 48 {
-		label = string([]rune(label)[:48])
-	}
-	if label != "" {
-		label += " · "
-	}
-	return b.sendSMS(ctx, sender, "["+label+extension+"] "+message)
-}

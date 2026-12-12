@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { AlertRegular } from "@fluentui/react-icons";
 import { ApiError, api } from "../../api";
-import { useI18n } from "../../lib/i18n";
+import { tf, useI18n } from "../../lib/i18n";
 import { Button } from "../ui/Button";
 import { Textarea } from "../ui/Input";
 import { Switch } from "../ui/Switch";
@@ -24,7 +24,7 @@ type YakPushStatus = {
   };
 };
 
-type TestKind = "message" | "call";
+type TestKind = "message" | "call" | "alert";
 
 const endpoint = "/settings/yak-push";
 const maskedFields = [
@@ -45,8 +45,14 @@ const testLabels = {
   message: {
     button: "发送测试消息",
     pending: "正在发送测试消息…",
-    success: "测试消息已提交给推送服务。请在 YakPhone 查看。",
-    failure: "测试消息发送失败。请检查自建推送配置。",
+    success: "分机 {extension} 已确认收到测试消息。",
+    failure: "未收到分机 {extension} 的确认。请在 YakPhone 中检查消息和注册状态。",
+  },
+  alert: {
+    button: "测试锁屏提醒",
+    pending: "正在发送锁屏提醒…",
+    success: "锁屏提醒已提交给推送服务。",
+    failure: "锁屏提醒发送失败。请检查自建推送配置。",
   },
   call: {
     button: "拨打测试电话",
@@ -56,6 +62,7 @@ const testLabels = {
   },
 } as const;
 const testErrors = new Map([
+  ["yak_message_offline", "请打开 YakPhone，等待分机 {extension} 通过 TLS 注册后再试。"],
   ["yak_push_not_ready", "对应的推送功能尚未就绪。确认已开启并保存后重试。"],
   ["yak_test_busy", "SIP 分机正在通话，请稍后再拨打测试电话。"],
   ["yak_test_timeout", "测试电话无人接听。请检查 YakPhone，再试一次。"],
@@ -78,7 +85,7 @@ export function YakPushCard({ sipSettings }: { sipSettings: SIPSettings | null }
   const [saveError, setSaveError] = useState("");
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState<TestKind | null>(null);
-  const [testResult, setTestResult] = useState<{ message: string; success: boolean } | null>(null);
+  const [testResult, setTestResult] = useState<{ message: string; success: boolean; extension?: string } | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -121,6 +128,12 @@ export function YakPushCard({ sipSettings }: { sipSettings: SIPSettings | null }
   const disabled = !secure || !status?.available || saving || testing !== null;
   const hasConfiguration = Boolean(status?.configured || configJSON.trim());
   const testsDisabled = disabled || status?.state !== "ready";
+  const needsTLS = !extension || noTarget || sipSettings?.transport !== "tls";
+  const testDisabled = {
+    message: testsDisabled || !status?.smsEnabled || needsTLS,
+    alert: testsDisabled || !status?.smsEnabled,
+    call: testsDisabled || !status?.callsEnabled || noTarget,
+  };
   const maskedConfig = status?.maskedConfig;
 
   async function save(event: FormEvent<HTMLFormElement>) {
@@ -162,20 +175,23 @@ export function YakPushCard({ sipSettings }: { sipSettings: SIPSettings | null }
     }
   }
 
-  async function runTest(kind: TestKind) {
-    if (testsDisabled || (kind === "message" ? !status?.smsEnabled : !status?.callsEnabled || noTarget)) return;
-    setTesting(kind);
+  async function runTest(test: TestKind) {
+    if (testDisabled[test]) return;
+    const kind = test === "alert" ? "message" : test;
+    // An unaddressed message tests APNs only, even if an extension is selected.
+    const targeted = test === "message" || (test === "call" && accounts.length > 1);
+    setTesting(test);
     setTestResult(null);
     try {
-      const result = await api<{ kind: TestKind; success: boolean }>(`${endpoint}/test`, {
+      const result = await api<{ kind: "message" | "call"; success: boolean }>(`${endpoint}/test`, {
         method: "POST",
-        body: kind === "call" && accounts.length > 1 ? { kind, extension } : { kind },
+        body: targeted ? { kind, extension } : { kind },
       });
       const success = result.kind === kind && result.success === true;
-      setTestResult({ message: success ? testLabels[kind].success : testLabels[kind].failure, success });
+      setTestResult({ message: success ? testLabels[test].success : testLabels[test].failure, success, extension });
     } catch (error) {
       const detail = error instanceof ApiError ? testErrors.get(error.code) : undefined;
-      setTestResult({ message: detail || testLabels[kind].failure, success: false });
+      setTestResult({ message: detail || testLabels[test].failure, success: false, extension });
     } finally {
       setTesting(null);
     }
@@ -236,31 +252,37 @@ export function YakPushCard({ sipSettings }: { sipSettings: SIPSettings | null }
                 <span>{t("短信提醒")}</span>
               </div>
             </div>
-            <p className="text-xs text-gray-500 dark:text-gray-400">{t("开启短信提醒后，所有启用分机的短信都会推送到这台 YakPhone，并标明来源。")}</p>
+            <p className="text-xs text-gray-500 dark:text-gray-400">{t("开启短信提醒后，每张卡收到的短信原文会通过 TLS 发给对应的分机。分机离线时只推送新短信提醒，打开 YakPhone 并完成注册后即可接收原文。")}</p>
             {saveError ? <p role="alert" className="text-sm text-red-700 dark:text-red-300">{t(saveError)}</p> : null}
             <Button type="submit" variant="primary" loading={saving} disabled={disabled || !hasConfiguration}>{t("保存 YakPhone 推送配置")}</Button>
             <div className="space-y-2 border-t border-gray-200 pt-4 dark:border-white/10">
               <p className="text-xs text-gray-500 dark:text-gray-400">{t("测试使用已保存的配置。接听测试电话后会播放提示音。")}</p>
-              <div className="flex flex-wrap gap-2">
-                <Button type="button" disabled={testsDisabled || !status.smsEnabled} loading={testing === "message"}
-                  onClick={() => void runTest("message")}>{t(testLabels.message.button)}</Button>
-                {accounts.length > 1 && targets.length > 0 && (
+              {needsTLS && status.smsEnabled && <p className="text-xs text-amber-800 dark:text-amber-300">{t("发送测试消息需要启用 SIP 分机，并将传输协议设为 TLS。")}</p>}
+              <div className="flex flex-wrap items-center gap-2">
+                {targets.length > 0 && (
                   <label className="flex min-w-0 items-center gap-2">
-                    <span className="shrink-0">{t("测试来电分机")}</span>
+                    <span className="shrink-0">{t("测试分机")}</span>
                     <select className="h-8 min-w-0 rounded-lg border border-[#dcdfe6] bg-white px-2 dark:border-white/15 dark:bg-gray-900"
-                      value={extension} disabled={testsDisabled || noTarget || !status.callsEnabled}
+                      value={extension} disabled={testDisabled.message && testDisabled.call}
                       onChange={event => { setSelected(event.target.value); setTestResult(null); }}>
                       {targets.map(row => <option key={row.extension} value={row.extension}>{row.extension} · {row.deviceId}</option>)}
                     </select>
                   </label>
                 )}
-                <Button type="button" disabled={testsDisabled || noTarget || !status.callsEnabled} loading={testing === "call"}
+                <Button type="button" disabled={testDisabled.message} loading={testing === "message"}
+                  onClick={() => void runTest("message")}>{t(testLabels.message.button)}</Button>
+                <Button type="button" disabled={testDisabled.call} loading={testing === "call"}
                   onClick={() => void runTest("call")}>{t(testLabels.call.button)}</Button>
+                <Button type="button" disabled={testDisabled.alert} loading={testing === "alert"}
+                  onClick={() => void runTest("alert")}>{t(testLabels.alert.button)}</Button>
               </div>
               {testing !== null && <p role="status" className="text-sm text-gray-600 dark:text-gray-300">{t(testLabels[testing].pending)}</p>}
-              {testResult && (testResult.success
-                ? <p role="status" className="text-sm text-green-700 dark:text-green-300">{t(testResult.message)}</p>
-                : <p role="alert" className="text-sm text-red-700 dark:text-red-300">{t(testResult.message)}</p>)}
+              {testResult && (
+                <p role={testResult.success ? "status" : "alert"}
+                  className={testResult.success ? "text-sm text-green-700 dark:text-green-300" : "text-sm text-red-700 dark:text-red-300"}>
+                  {tf(testResult.message, { extension: testResult.extension })}
+                </p>
+              )}
             </div>
           </form>
         )}

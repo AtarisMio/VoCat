@@ -115,6 +115,15 @@ func (c *Client) SupportsMessage() bool {
 	return c != nil && c.origin != ""
 }
 
+// NotifyAlert submits no message, sender or account to the APNs relay.
+// Older relays fail closed rather than inserting SMS in the default account.
+func (c *Client) NotifyAlert(ctx context.Context) error {
+	if !c.SupportsMessage() {
+		return errors.New("Yak SMS alerts require the self-hosted relay")
+	}
+	return c.post(ctx, c.origin+"/v1/alert", struct{}{})
+}
+
 // NotifyMessage delivers a message through the opt-in self-hosted service.
 func (c *Client) NotifyMessage(ctx context.Context, senderURI, message string) error {
 	if !c.SupportsMessage() {

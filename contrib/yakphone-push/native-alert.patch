@@ -1,0 +1,117 @@
+diff --git a/go/internal/push/server.go b/go/internal/push/server.go
+index 3e6cd1c..fe2079d 100644
+--- a/go/internal/push/server.go
++++ b/go/internal/push/server.go
+@@ -148,7 +148,7 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 		apiError(w, http.StatusUnauthorized, "unauthorized", "authorization")
+ 		return
+ 	}
+-	if r.URL.Path != "/v1/call" && r.URL.Path != "/v1/message" {
++	if r.URL.Path != "/v1/call" && r.URL.Path != "/v1/message" && r.URL.Path != "/v1/alert" {
+ 		apiError(w, http.StatusNotFound, "endpoint not found", "request")
+ 		return
+ 	}
+@@ -188,11 +188,24 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 		if err == nil {
+ 			encoded, err = encodeCall(c, body)
+ 		}
+-	} else {
+-		if s.message == nil {
+-			apiError(w, http.StatusServiceUnavailable, "message target is not configured", "configuration")
++	} else if s.message == nil {
++		apiError(w, http.StatusServiceUnavailable, "message target is not configured", "configuration")
++		return
++	} else if r.URL.Path == "/v1/alert" {
++		// DisallowUnknownFields rejects all fields. A pointer also distinguishes null from {}.
++		var input *struct{}
++		if !decodeRequest(w, r, &input) {
++			return
++		}
++		if input == nil {
++			apiError(w, http.StatusBadRequest, "empty JSON object required", "request")
+ 			return
+ 		}
++		c = *s.message
++		pushType = "alert"
++		// No Yak message envelope: the account-specific content travels over SIP.
++		encoded = []byte(`{"aps":{"alert":{"title":"VoCat","body":"收到新短信，请打开 Yak 查看。"},"sound":"default"}}`)
++	} else {
+ 		var input messageRequest
+ 		if !decodeRequest(w, r, &input) {
+ 			return
+diff --git a/go/internal/push/server_test.go b/go/internal/push/server_test.go
+index bf630f3..3837861 100644
+--- a/go/internal/push/server_test.go
++++ b/go/internal/push/server_test.go
+@@ -212,3 +212,71 @@ func TestAPNsHTTP2ConnectionReuse(t *testing.T) {
+ 		t.Fatal("APNs TLS connection was not reused", connections.Load())
+ 	}
+ }
++
++func TestVoCatAlertOnly(t *testing.T) {
++	s := testService(t)
++	s.message.Token = strings.Repeat("02", 32)
++	s.message.Message.AlertToken = s.message.Token
++	s.message.EncryptPayload = true
++	s.message.Message.Body = "must never reach the alert"
++	calls := 0
++	s.client.Transport = testTransport(func(r *http.Request) (*http.Response, error) {
++		calls++
++		if r.URL.Path != "/3/device/"+s.message.Message.AlertToken ||
++			r.Header.Get("apns-topic") != "com.yakteam.phone" ||
++			r.Header.Get("apns-push-type") != "alert" ||
++			!strings.HasPrefix(r.Header.Get("Authorization"), "bearer ") {
++			t.Fatal("wrong APNs destination or headers")
++		}
++		body, err := io.ReadAll(r.Body)
++		const want = `{"aps":{"alert":{"title":"VoCat","body":"收到新短信，请打开 Yak 查看。"},"sound":"default"}}`
++		if err != nil || string(body) != want {
++			t.Fatalf("expected only a fixed native alert, got %q, err %v", body, err)
++		}
++		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
++	})
++	if got := requestService(s, "/v1/alert", "{}").Code; got != 200 || calls != 1 {
++		t.Fatalf("alert returned %d with %d upstream requests", got, calls)
++	}
++}
++
++func TestVoCatAlertRejectsInvalidRequests(t *testing.T) {
++	s := testService(t)
++	s.client.Transport = testTransport(func(*http.Request) (*http.Response, error) {
++		t.Fatal("invalid request reached APNs")
++		return nil, nil
++	})
++	const path = "/v1/alert"
++	for _, tc := range []struct {
++		method, key, mediaType string
++		want                   int
++	}{
++		{"POST", "", "application/json", 401},
++		{"POST", "Bearer wrong", "application/json", 401},
++		{"POST", "Bearer " + testAPIKey, "text/plain", 415},
++		{"GET", "Bearer " + testAPIKey, "application/json", 405},
++	} {
++		req := httptest.NewRequest(tc.method, path, strings.NewReader("{}"))
++		req.Header.Set("Authorization", tc.key)
++		req.Header.Set("Content-Type", tc.mediaType)
++		out := httptest.NewRecorder()
++		s.ServeHTTP(out, req)
++		if out.Code != tc.want {
++			t.Fatalf("got %d, want %d", out.Code, tc.want)
++		}
++	}
++	for _, body := range []string{"", "null", "[]", "{}{}", `{"body":"private"}`, `{"sender_uri":null}`} {
++		if got := requestService(s, path, body).Code; got != 400 {
++			t.Errorf("body %q: got %d, want 400", body, got)
++		}
++	}
++	s.slots = make(chan struct{})
++	if got := requestService(s, path, "{}").Code; got != 429 {
++		t.Errorf("no available slots: got %d, want 429", got)
++	}
++	s.slots = make(chan struct{}, 1)
++	s.message = nil
++	if got := requestService(s, path, "{}").Code; got != 503 {
++		t.Errorf("missing alert target: got %d, want 503", got)
++	}
++}

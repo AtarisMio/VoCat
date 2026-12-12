@@ -58,7 +58,7 @@ async function mockSettings(page: Page) {
         expect(request.method()).toBe("POST");
         const { kind } = request.postDataJSON();
         expect(["message", "call"]).toContain(kind);
-        tests.push({ kind });
+        tests.push(request.postDataJSON());
         if (tests.filter((submission) => submission.kind === "call").length > 1) {
           await route.fulfill({ status: 409, json: { error: { code: "yak_test_busy" } } });
           return;
@@ -101,23 +101,26 @@ test("saves YakPhone export over HTTPS and updates only toggles when the export 
   expect(saves[1]).toEqual({ calls_enabled: true, sms_enabled: false });
 });
 
-test("sends each YakPhone test using saved settings without submitting the edit form", async ({ page }) => {
+test("allows lock-screen and legacy call tests without a SIP target but disables SIP messages", async ({ page }) => {
   const { saves, tests } = await mockSettings(page);
   await page.goto("/settings");
 
   const card = page.getByRole("region", { name: /YakPhone 自建推送/ });
   const testMessage = card.getByRole("button", { name: "发送测试消息" });
+  const testAlert = card.getByRole("button", { name: "测试锁屏提醒" });
   const testCall = card.getByRole("button", { name: "拨打测试电话" });
   const save = card.getByRole("button", { name: "保存 YakPhone 推送配置" });
   await expect(testMessage).toBeDisabled();
+  await expect(testAlert).toBeDisabled();
   await expect(testCall).toBeDisabled();
 
   const config = card.getByRole("textbox", { name: "YakPhone 导出的配置 JSON" });
   await config.fill(fixtureConfig);
   await save.click();
-  await expect(testMessage).toBeEnabled();
-  await testMessage.click();
-  await expect(card.getByText("测试消息已提交给推送服务。请在 YakPhone 查看。")).toBeVisible();
+  await expect(testAlert).toBeEnabled();
+  await expect(testMessage).toBeDisabled();
+  await testAlert.click();
+  await expect(card.getByText("锁屏提醒已提交给推送服务。")).toBeVisible();
   await testCall.click();
   await expect(card.getByText("测试电话已接通。")).toBeVisible();
   expect(tests).toEqual([{ kind: "message" }, { kind: "call" }]);
@@ -129,6 +132,7 @@ test("sends each YakPhone test using saved settings without submitting the edit 
   await save.click();
   await expect(testMessage).toBeDisabled();
   await expect(testCall).toBeEnabled();
+  await expect(testAlert).toBeDisabled();
 });
 
 test("does not accept push credentials over HTTP", async ({ page }) => {
@@ -140,6 +144,7 @@ test("does not accept push credentials over HTTP", async ({ page }) => {
   await expect(card.getByRole("textbox", { name: "YakPhone 导出的配置 JSON" })).toBeDisabled();
   await expect(card.getByRole("button", { name: "保存 YakPhone 推送配置" })).toBeDisabled();
   await expect(card.getByRole("button", { name: "发送测试消息" })).toBeDisabled();
+  await expect(card.getByRole("button", { name: "测试锁屏提醒" })).toBeDisabled();
   await expect(card.getByRole("button", { name: "拨打测试电话" })).toBeDisabled();
   expect(saves).toEqual([]);
   expect(tests).toEqual([]);

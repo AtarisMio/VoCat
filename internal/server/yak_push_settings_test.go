@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"vocat/internal/sipbridge/endpoint"
 	"vocat/internal/sipbridge/yakpush"
 )
 
@@ -138,13 +139,30 @@ func TestYakPushTestRequiresReadyHTTPSAndUsesOnlyFixedTests(t *testing.T) {
 		t.Fatal(err)
 	}
 	post("https", `{"kind":"message"}`, http.StatusOK, `"kind":"message"`)
+	post("https", `{"kind":"message","extension":"1002"}`, http.StatusOK, `"kind":"message"`)
+	post("https", `{"kind":"message","extension":"1002","body":"oops"}`, http.StatusBadRequest, "invalid_yak_test")
+	post("https", `{"kind":"message","extension":"9999"}`, http.StatusConflict, "yak_message_offline")
+	if tester.target != "1002" {
+		t.Fatal("message did not target selected extension")
+	}
 	post("https", `{"kind":"call"}`, http.StatusOK, `"kind":"call"`)
 	if tester.messages != 1 || tester.calls != 1 {
 		t.Fatal("configured tests were not dispatched")
 	}
 }
 
-type testYakPushDispatcher struct{ messages, calls int }
+type testYakPushDispatcher struct {
+	messages, calls int
+	target          string
+}
+
+func (d *testYakPushDispatcher) TestExtensionMessage(_ context.Context, ext string) error {
+	if ext != "1002" {
+		return endpoint.ErrMessageOffline
+	}
+	d.target = ext
+	return nil
+}
 
 func (d *testYakPushDispatcher) TestMessage(context.Context) error { d.messages++; return nil }
 func (d *testYakPushDispatcher) TestCall(context.Context) error    { d.calls++; return nil }

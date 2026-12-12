@@ -206,6 +206,18 @@ func (s *Settings) SMSRevision() string {
 	return desired.Revision
 }
 
+// SMSState snapshots the subscription and its supervisor acknowledgment
+// together, so a change of phone cannot race queue selection.
+func (s *Settings) SMSState() (revision string, enabled, ready bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	desired, err := s.readDesired()
+	if err != nil {
+		return "", false, false
+	}
+	return desired.Revision, desired.SMSEnabled, s.viewLocked().State == "ready"
+}
+
 type smsRevisionKey struct{}
 
 // ContextWithSMSRevision binds a queued message to the configuration under
